@@ -47,7 +47,7 @@ class VisionConfig:
 
     api_key: str | None = field(default=None, repr=False)
     model_name: str = "gemini-3.8-flash"
-    timeout_seconds: float = 15.0
+    timeout_seconds: float = 60.0
     max_retries: int = 2
     backoff_seconds: float = 0.5
     low_confidence_threshold: float = 0.65
