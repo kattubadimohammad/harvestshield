@@ -110,9 +110,9 @@ Complete this section with actual command output/results. Do not enter assumed o
 | Check | Result | Evidence / notes |
 |---|---|---|
 | Focused M5 tests | Covered by passing full suite | GitHub Actions: `python -m pytest -q` |
-| Complete M1–M5 test suite | **109 passed** | GitHub Actions run `46623129166`; 109 passed in 1.29s |
+| Complete M1–M5 test suite | **110 passed** | GitHub Actions run `46633944211`; 110 passed in 1.54s |
 | Migration tests on prior schema | Passing | `test_m5_migration_preserves_legacy_rows_and_is_idempotent` |
-| Optimizer integration and snapshot tests | Passing | Adapter tests and golden snapshot provenance assertion included in the 109-test suite |
+| Optimizer integration and snapshot tests | Passing | Adapter tests, variety ambiguity regression test, and golden snapshot provenance assertion included in the 110-test suite |
 | data.gov.in live smoke test | **Not run** | No API key was supplied for this verification; live endpoint remains unverified |
 | Secret/configuration review | Review pending | Keep live credentials in environment configuration; final repository review remains required |
 
