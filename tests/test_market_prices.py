@@ -548,6 +548,36 @@ class TestRepository:
         assert rows["modal_price_inr_per_kg"] == pytest.approx(12.34567)
         assert rows["fetched_at"] == "2026-11-29T09:00:00Z"
 
+    def test_m5_migration_preserves_legacy_rows_and_is_idempotent(self) -> None:
+        conn = _fresh_conn()
+        _seed_market_and_crop(conn)
+        repo = MandiPriceRepository(conn)
+        repo.upsert(self._make_price())
+        # Simulate the pre-M5 database schema while retaining the existing row.
+        for column in (
+            "min_price_inr_per_quintal",
+            "modal_price_inr_per_quintal",
+            "max_price_inr_per_quintal",
+            "price_unit_raw",
+        ):
+            conn.execute(f"ALTER TABLE mandi_prices DROP COLUMN {column}")
+        from harvestshield.db.schema import migrate_database
+        applied = migrate_database(conn)
+        assert {
+            "mandi_prices.min_price_inr_per_quintal",
+            "mandi_prices.modal_price_inr_per_quintal",
+            "mandi_prices.max_price_inr_per_quintal",
+            "mandi_prices.price_unit_raw",
+        }.issubset(set(applied))
+        row = conn.execute(
+            "SELECT modal_price_inr_per_kg, modal_price_inr_per_quintal, "
+            "price_unit_raw FROM mandi_prices"
+        ).fetchone()
+        assert row["modal_price_inr_per_kg"] == pytest.approx(10.0)
+        assert row["modal_price_inr_per_quintal"] is None
+        assert row["price_unit_raw"] is None
+        assert migrate_database(conn) == []
+
     def test_different_grades_stored_separately(self) -> None:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
