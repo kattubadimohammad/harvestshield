@@ -7,8 +7,8 @@ table.  It enforces:
 
 - Idempotent upserts via the existing UNIQUE constraint on
   (market_id, crop_id, variety, grade, arrival_date, source_type).
-- Freshness classification based on configurable TTL thresholds.
-- No silent partial-result claims: missing/stale prices raise, not default.
+- Freshness classification based on source arrival_date and configurable TTL thresholds.
+- No silent partial-result claims: missing/stale/ambiguous prices raise, not default.
 
 Freshness thresholds (defaults, overridable via AppConfig)
 ----------------------------------------------------------
@@ -157,6 +157,7 @@ class MandiPriceRepository:
         market_id: str,
         crop_id: str,
         grade: str = "FAQ",
+        variety: str | None = None,
         now_utc: datetime | None = None,
     ) -> NormalizedMandiPrice | None:
         """Return the most recent valid observed price for a market/crop pair.
@@ -170,8 +171,13 @@ class MandiPriceRepository:
         if now_utc is None:
             now_utc = _now_utc()
 
-        row = self._conn.execute(
-            """
+        params: list[object] = [market_id, crop_id, grade, _SOURCE_TYPE]
+        variety_clause = ""
+        if variety is not None:
+            variety_clause = " AND variety = ?"
+            params.append(variety)
+        rows = self._conn.execute(
+            f"""
             SELECT
                 market_id, crop_id, variety, grade, arrival_date,
                 min_price_inr_per_kg, modal_price_inr_per_kg,
@@ -180,18 +186,26 @@ class MandiPriceRepository:
                 max_price_inr_per_quintal, price_unit_raw
             FROM mandi_prices
             WHERE market_id = ?
-              AND crop_id   = ?
+              AND crop_id = ?
               AND grade = ?
-              AND source_type = ?
+              AND source_type = ?{variety_clause}
             ORDER BY arrival_date DESC, fetched_at DESC
-            LIMIT 1
-            """,
-            (market_id, crop_id, grade, _SOURCE_TYPE),
-        ).fetchone()
+            LIMIT 2
+            """
+            , params
+        ).fetchall()
 
-        if row is None:
+        if not rows:
             return None
-
+        if variety is None and len(rows) > 1:
+            first, second = rows[0], rows[1]
+            if first["arrival_date"] == second["arrival_date"] and first["variety"] != second["variety"]:
+                raise MarketPriceUnavailableError(
+                    f"Multiple varieties have equally recent prices for market_id={market_id!r}, "
+                    f"crop_id={crop_id!r}, grade={grade!r}. Specify a variety; "
+                    "the optimizer must not choose an arbitrary variety."
+                )
+        row = rows[0]
         fetched_at = _parse_fetched_at(row["fetched_at"])
         freshness = _classify_freshness(
             row["arrival_date"],
