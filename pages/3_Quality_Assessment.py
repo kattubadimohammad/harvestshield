@@ -66,6 +66,7 @@ uploaded = st.file_uploader(
     "Upload produce image",
     type=["jpg", "jpeg", "png", "webp"],
     help="Maximum 5 MB. The image is sanitized and resized before analysis; the original image is not stored.",
+    max_upload_size=5,
 )
 
 if uploaded is not None:
