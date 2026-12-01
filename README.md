@@ -2,17 +2,21 @@
 
 AI & Weather-Aware Post-Harvest Dispatch Intelligence (Adaptics – Open Innovation Hackathon 2026).
 
-> **Current Implementation Status: Milestone 5 Complete (AGMARKNET Market Price Integration)**
-> Streamlit UI is planned for a future milestone pending explicit approval.
+> **Current Implementation Status: M1–M4 accepted; M5 implementation pending corrections and final review.**
+> M6 (Streamlit UI) and M7 (end-to-end testing and deployment) have not started. Work on each milestone requires explicit approval.
 
 ## Implemented Scope
 - **Milestone 1 (Foundation):** Environment-safe configuration (`src/harvestshield/config.py`), 9-table SQLite schema with `PRAGMA foreign_keys = ON` and audit indexes (`src/harvestshield/db/schema.py`), primary-source provenance validator (`src/harvestshield/domain/provenance.py`), Gate 4 threshold safety & `HumanThresholdException` (`src/harvestshield/domain/threshold_safety.py`), and versioned crop registry (`src/harvestshield/domain/crop_registry.py`).
 - **Milestone 2 (Deterministic Engine):** Full-precision VPD moisture shrink, $Q_{10}$ biological decay with separate calibration-interval tracking, separate chilling and freezing penalties (`FreezePenaltyConfig`), closed-form cull fraction, Estimated Arrival Condition Tiers (`Tier 1/2/3`), cost waterfall, 5-gate cold-hub checks, and deterministic ranking + SQLite audit snapshot persistence (`src/harvestshield/engine/`).
 - **Milestone 3 (Open-Meteo Weather Integration):** Configurable HTTP client with unit/schema validation, timeouts & retries (`src/harvestshield/integrations/weather/open_meteo.py`), SQLite `weather_observations` persistence with temporal window + age freshness (`src/harvestshield/integrations/weather/repository.py`), fractional-hour `WeatherSegment` mapping preserving crate heat offset and `origin_anchored_proxy_not_route_wide` scope.
 - **Milestone 4 (Gemini Vision Crop Quality Assessment):** Secure image intake with EXIF/PII stripping (`src/harvestshield/integrations/vision/image_intake.py`), structured `google-genai` client (`src/harvestshield/integrations/vision/gemini_client.py`), crop-registry & maturity validation (`src/harvestshield/integrations/vision/crop_validator.py`), explicitly uncalibrated `Q_eff` heuristic mapping (`src/harvestshield/integrations/vision/q_eff_mapper.py`), and SQLite audit persistence (`src/harvestshield/integrations/vision/repository.py`).
-- **Milestone 5 (AGMARKNET Market Price Integration):** Official data.gov.in AGMARKNET mandi price integration for Tomato, Onion, Mango and Spinach (`src/harvestshield/integrations/market_prices/`). Paginated HTTP client with configurable timeout and bounded exponential-backoff retry, explicit INR/quintal → INR/kg unit conversion (÷ 100) with original values preserved, freshness classification (fresh / usable / stale), idempotent SQLite persistence, commodity/location mapping, and optimizer integration that **never fabricates or interpolates missing prices** (`MarketPriceUnavailableError` / `MarketPriceStaleError` safety contract).
+- **Milestone 5 (AGMARKNET Market Price Integration — review pending):** Initial data.gov.in AGMARKNET integration is present in `src/harvestshield/integrations/market_prices/`, including a paginated HTTP client, INR/quintal-to-INR/kg normalization, commodity mapping, persistence, and market-price service. This milestone is **not yet accepted**. The following items remain to be corrected and verified before acceptance:
+  1. Calculate price freshness from the source market `arrival_date`, not the local `fetched_at` timestamp.
+  2. Demonstrate that the optimizer consumes the validated market price, rejects missing/stale prices, and snapshots price provenance.
+  3. Verify that original source price values and units are retained without reconstructing them from rounded normalized values; add a safe migration if required.
+  4. Verify re-ingestion updates fetch/provenance metadata while preserving distinct variety and grade records.
 
-## AGMARKNET Market Price Setup (Milestone 5)
+## AGMARKNET Market Price Setup (Milestone 5 — implementation under review)
 
 ### Environment variable
 
@@ -45,8 +49,8 @@ diagnostic output.
 - HarvestShield converts to **INR per kg** by dividing by 100 (explicit, labelled).
 - Converted values are **never treated as independent source observations**.
 - Not all mandis report all commodities or varieties.
-- Data freshness: `fresh` ≤ 48 h; `usable` ≤ 7 days; `stale` > 7 days.
-- Missing and stale prices raise explicit errors — HarvestShield **never fabricates or interpolates prices**.
+- The intended freshness bands are `fresh` ≤ 48 h; `usable` ≤ 7 days; `stale` > 7 days. Their implementation must be verified against the source `arrival_date` before M5 is accepted.
+- Missing and stale prices are intended to raise explicit errors; optimizer enforcement remains part of the pending M5 verification.
 
 ### Manual live smoke test
 
