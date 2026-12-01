@@ -2,7 +2,7 @@
 
 AI & Weather-Aware Post-Harvest Dispatch Intelligence (Adaptics – Open Innovation Hackathon 2026).
 
-> **Current Implementation Status: M1–M4 accepted; M5 implementation pending corrections and final review.**
+> **Current Implementation Status: M1–M4 accepted; M5 source corrections committed, automated verification and final review pending.**
 > M6 (Streamlit UI) and M7 (end-to-end testing and deployment) have not started. Work on each milestone requires explicit approval.
 
 ## Implemented Scope
@@ -10,11 +10,7 @@ AI & Weather-Aware Post-Harvest Dispatch Intelligence (Adaptics – Open Innovat
 - **Milestone 2 (Deterministic Engine):** Full-precision VPD moisture shrink, $Q_{10}$ biological decay with separate calibration-interval tracking, separate chilling and freezing penalties (`FreezePenaltyConfig`), closed-form cull fraction, Estimated Arrival Condition Tiers (`Tier 1/2/3`), cost waterfall, 5-gate cold-hub checks, and deterministic ranking + SQLite audit snapshot persistence (`src/harvestshield/engine/`).
 - **Milestone 3 (Open-Meteo Weather Integration):** Configurable HTTP client with unit/schema validation, timeouts & retries (`src/harvestshield/integrations/weather/open_meteo.py`), SQLite `weather_observations` persistence with temporal window + age freshness (`src/harvestshield/integrations/weather/repository.py`), fractional-hour `WeatherSegment` mapping preserving crate heat offset and `origin_anchored_proxy_not_route_wide` scope.
 - **Milestone 4 (Gemini Vision Crop Quality Assessment):** Secure image intake with EXIF/PII stripping (`src/harvestshield/integrations/vision/image_intake.py`), structured `google-genai` client (`src/harvestshield/integrations/vision/gemini_client.py`), crop-registry & maturity validation (`src/harvestshield/integrations/vision/crop_validator.py`), explicitly uncalibrated `Q_eff` heuristic mapping (`src/harvestshield/integrations/vision/q_eff_mapper.py`), and SQLite audit persistence (`src/harvestshield/integrations/vision/repository.py`).
-- **Milestone 5 (AGMARKNET Market Price Integration — review pending):** Initial data.gov.in AGMARKNET integration is present in `src/harvestshield/integrations/market_prices/`, including a paginated HTTP client, INR/quintal-to-INR/kg normalization, commodity mapping, persistence, and market-price service. This milestone is **not yet accepted**. The following items remain to be corrected and verified before acceptance:
-  1. Calculate price freshness from the source market `arrival_date`, not the local `fetched_at` timestamp.
-  2. Demonstrate that the optimizer consumes the validated market price, rejects missing/stale prices, and snapshots price provenance.
-  3. Verify that original source price values and units are retained without reconstructing them from rounded normalized values; add a safe migration if required.
-  4. Verify re-ingestion updates fetch/provenance metadata while preserving distinct variety and grade records.
+- **Milestone 5 (AGMARKNET Market Price Integration — verification pending):** Source corrections have been committed in `src/harvestshield/integrations/market_prices/`, `src/harvestshield/engine/`, and `src/harvestshield/db/schema.py`. Freshness now uses the source `arrival_date` anchored at 00:00 Asia/Kolkata; original INR/quintal values and units have dedicated database fields with an additive migration; re-ingestion uses an upsert; and the service now adapts verified market quotes into `MarketQuoteInput` with provenance carried into optimizer snapshots. Automated tests were updated/added, but the complete test suite and final code review are still pending. M5 is **not yet accepted**.
 
 ## AGMARKNET Market Price Setup (Milestone 5 — implementation under review)
 
@@ -49,8 +45,8 @@ diagnostic output.
 - HarvestShield converts to **INR per kg** by dividing by 100 (explicit, labelled).
 - Converted values are **never treated as independent source observations**.
 - Not all mandis report all commodities or varieties.
-- The intended freshness bands are `fresh` ≤ 48 h; `usable` ≤ 7 days; `stale` > 7 days. Their implementation must be verified against the source `arrival_date` before M5 is accepted.
-- Missing and stale prices are intended to raise explicit errors; optimizer enforcement remains part of the pending M5 verification.
+- The intended freshness bands are `fresh` ≤ 48 h; `usable` ≤ 7 days; `stale` > 7 days. Freshness is calculated from the source `arrival_date` anchored at 00:00 Asia/Kolkata; automated boundary tests and final verification remain pending.
+- Missing and stale prices are intended to raise explicit errors; the market-price service rejects missing, stale, invalid-date, and unverified-market quotes before creating optimizer input; full end-to-end verification remains pending.
 
 ### Manual live smoke test
 
