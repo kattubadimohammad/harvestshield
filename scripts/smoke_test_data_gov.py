@@ -99,8 +99,8 @@ def main() -> int:
         return 1
 
     if not raw_records:
-        print("[smoke-test] No records returned — check commodity name or filters.")
-        return 0
+        print("[smoke-test] FAILED: no records returned — check commodity name or filters.")
+        return 2
 
     print(f"[smoke-test] Fetched {len(raw_records)} raw record(s).\n")
     now = datetime.now(tz=timezone.utc)
