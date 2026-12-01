@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timezone
 
@@ -56,6 +57,12 @@ def test_golden_example_1_tomato_firm_ripe(seeded_conn: sqlite3.Connection) -> N
         price_observed_at="2026-11-28",
         commission_pct=4.0,
         cess_pct=1.0,
+        market_price_audit={
+            "source_name": "AGMARKNET test source",
+            "resource_id": "test-resource",
+            "modal_price_inr_per_quintal": 2200.0,
+            "price_unit_raw": "INR/quintal",
+        },
     )
     mkt_b = MarketQuoteInput(
         market_id="mkt_y",
@@ -173,6 +180,13 @@ def test_golden_example_1_tomato_firm_ripe(seeded_conn: sqlite3.Connection) -> N
     )
 
     assert len(res.ranked_feasible_options) == 3
+    snapshot = json.loads(res.input_snapshot_json)
+    quote_audit = next(
+        item for item in snapshot["candidate_market_quotes"]
+        if item["target_market_id"] == "mkt_x"
+    )
+    assert quote_audit["market_price_audit"]["resource_id"] == "test-resource"
+    assert quote_audit["market_quote"]["modal_price_inr_per_kg"] == 22.0
     opt_c, opt_a, opt_b = res.ranked_feasible_options
 
     assert opt_c.target_market_id == "mkt_z"
