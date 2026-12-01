@@ -14,6 +14,7 @@ st.set_page_config(
 overview = st.Page("pages/1_Overview.py", title="Overview", icon=":material/dashboard:", default=True)
 register = st.Page("pages/2_Register_Batch.py", title="Register Batch", icon=":material/add_box:")
 quality = st.Page("pages/3_Quality_Assessment.py", title="Quality Assessment", icon=":material/health_and_safety:")
+review = st.Page("pages/7_Human_Review.py", title="Human Review", icon=":material/fact_check:")
 market = st.Page("pages/4_Market_Weather.py", title="Market & Weather", icon=":material/cloud:")
 optimizer = st.Page("pages/5_Dispatch_Optimizer.py", title="Dispatch Optimizer", icon=":material/route:")
 history = st.Page("pages/6_Reports_History.py", title="Reports & History", icon=":material/assessment:")
@@ -29,7 +30,7 @@ st.info(
 
 navigation = st.navigation(
     {
-        "Workspace": [overview, register, quality],
+        "Workspace": [overview, register, quality, review],
         "Intelligence": [market, optimizer],
         "Records": [history],
     }
