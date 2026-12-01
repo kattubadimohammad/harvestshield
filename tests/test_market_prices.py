@@ -789,6 +789,7 @@ class TestService:
     def test_optimizer_rejects_ambiguous_varieties_without_explicit_selection(self) -> None:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
+        conn.execute("UPDATE market_locations SET is_verified=1 WHERE market_id='mkt_pune'")
         repo = MandiPriceRepository(conn)
         first = self._make_price()
         second = NormalizedMandiPrice(
