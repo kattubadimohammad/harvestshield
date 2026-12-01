@@ -15,6 +15,8 @@ Options
   --district   Optional district filter
   --market     Optional market name filter
   --limit      Maximum records to fetch (default: 5)
+  --timeout    Per-request timeout in seconds (default: 60)
+  --base-url   Optional full resource endpoint override (or set DATA_GOV_IN_API_BASE_URL)
 
 The API key is NEVER printed or logged.  Any error is reported to stderr.
 
@@ -52,6 +54,8 @@ def main() -> int:
     parser.add_argument("--district", default=None, help="District filter (optional)")
     parser.add_argument("--market", default=None, help="Market name filter (optional)")
     parser.add_argument("--limit", type=int, default=5, help="Max records to fetch")
+    parser.add_argument("--timeout", type=float, default=60.0, help="Per-request timeout in seconds")
+    parser.add_argument("--base-url", default=os.environ.get("DATA_GOV_IN_API_BASE_URL"), help="Optional resource endpoint override")
     args = parser.parse_args()
 
     api_key = os.environ.get("DATA_GOV_IN_API_KEY", "").strip()
@@ -74,9 +78,13 @@ def main() -> int:
     print(f"[smoke-test] API key   : ***REDACTED***")
     print()
 
+    if args.timeout <= 0:
+        parser.error("--timeout must be greater than 0")
+
     cfg = DataGovClientConfig(
         api_key=api_key,
-        timeout_seconds=15.0,
+        base_url=args.base_url or DataGovClientConfig.__dataclass_fields__["base_url"].default,
+        timeout_seconds=args.timeout,
         max_retries=2,
         backoff_seconds=1.0,
         page_limit=min(args.limit, 100),
