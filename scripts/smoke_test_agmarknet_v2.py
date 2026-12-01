@@ -49,6 +49,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=30.0)
     parser.add_argument("--commodity", default="Tomato")
     parser.add_argument("--state", default="Karnataka")
+    parser.add_argument("--market", default="APMC Hubballi", help="Market name substring for the live price test")
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be greater than zero")
@@ -132,8 +133,89 @@ def main() -> int:
             f"| district_id={row.get('district_id')}"
         )
 
-    print("[agmarknet-v2] SUCCESS: public filter catalogue and requested master-data matches verified.")
-    print("[agmarknet-v2] This probe does not verify live price records, dates, or price units.")
+    # Use a named market from the returned state catalogue, not a guessed ID.
+    market_matches = _matches(state_markets, "mkt_name", args.market)
+    if not market_matches:
+        print(f"[agmarknet-v2] FAILED: market {args.market!r} not found in matched state.")
+        return 6
+    selected_market = market_matches[0]
+    commodity = commodity_matches[0]
+    state = state_matches[0]
+    print(
+        f"[agmarknet-v2] Price test selection: {selected_market.get('mkt_name')} "
+        f"(market_id={selected_market.get('id')}), {commodity.get('cmdt_name')} "
+        f"(commodity_id={commodity.get('cmdt_id')}), {state.get('state_name')} "
+        f"(state_id={state.get('state_id')})"
+    )
+
+    # One low-volume request to the documented public last-week endpoint.
+    price_url = urljoin(BASE_URL, "prices-and-arrivals/market-price/lastweek")
+    params = {
+        "marketId": selected_market.get("id"),
+        "stateId": state.get("state_id"),
+        "commodityId": commodity.get("cmdt_id"),
+        "includeExcel": "false",
+    }
+    try:
+        price_response = requests.get(
+            price_url, headers=HEADERS, params=params, timeout=args.timeout
+        )
+    except requests.Timeout:
+        print("[agmarknet-v2] PRICE TEST FAILED: request timed out.", file=sys.stderr)
+        return 7
+    except requests.RequestException as exc:
+        print(
+            f"[agmarknet-v2] PRICE TEST FAILED: network error ({type(exc).__name__}).",
+            file=sys.stderr,
+        )
+        return 7
+
+    print(f"[agmarknet-v2] Price endpoint HTTP status: {price_response.status_code}")
+    if not price_response.ok:
+        print("[agmarknet-v2] PRICE TEST FAILED: non-success HTTP response.")
+        return 8
+    try:
+        price_payload = price_response.json()
+    except ValueError:
+        print("[agmarknet-v2] PRICE TEST FAILED: response was not JSON.")
+        return 9
+
+    print(f"[agmarknet-v2] Price response type: {type(price_payload).__name__}")
+    if isinstance(price_payload, dict):
+        print(f"[agmarknet-v2] Price response keys: {list(price_payload.keys())}")
+        price_data = price_payload.get("data", price_payload)
+        if isinstance(price_data, dict):
+            print(f"[agmarknet-v2] Price data keys: {list(price_data.keys())}")
+            records = next(
+                (value for value in price_data.values() if isinstance(value, list)),
+                [],
+            )
+        elif isinstance(price_data, list):
+            records = price_data
+        else:
+            records = []
+        print(f"[agmarknet-v2] Price records: {len(records)}")
+        if records and isinstance(records[0], dict):
+            print(f"[agmarknet-v2] First record fields: {list(records[0].keys())}")
+            print(f"[agmarknet-v2] First record sample: {records[0]}")
+        elif not records:
+            print(f"[agmarknet-v2] Price data preview: {str(price_data)[:1000]}")
+    elif isinstance(price_payload, list):
+        records = price_payload
+        print(f"[agmarknet-v2] Price records: {len(records)}")
+        if records and isinstance(records[0], dict):
+            print(f"[agmarknet-v2] First record fields: {list(records[0].keys())}")
+            print(f"[agmarknet-v2] First record sample: {records[0]}")
+    else:
+        records = []
+        print(f"[agmarknet-v2] Price response preview: {str(price_payload)[:1000]}")
+
+    if not records:
+        print("[agmarknet-v2] PRICE TEST INCONCLUSIVE: endpoint responded, but no price rows were returned.")
+        return 10
+
+    print("[agmarknet-v2] SUCCESS: public filter catalogue and live price records retrieved.")
+    print("[agmarknet-v2] Confirm price field meanings and units before production use.")
     return 0
 
 
