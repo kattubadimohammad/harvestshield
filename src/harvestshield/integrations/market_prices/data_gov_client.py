@@ -20,6 +20,7 @@ HTTP 429, 500, 502, 503, 504 trigger a bounded exponential-backoff retry up to
 
 from __future__ import annotations
 
+import os
 import time
 from urllib.parse import quote, quote_plus
 from collections.abc import Callable
@@ -39,9 +40,10 @@ from harvestshield.integrations.market_prices.models import (
     RawMandiRecord,
 )
 
-_DATA_GOV_BASE_URL = (
-    f"https://api.data.gov.in/resource/{DATA_GOV_IN_RESOURCE_ID}"
-)
+_DATA_GOV_BASE_URL = os.environ.get(
+    "DATA_GOV_IN_API_BASE_URL",
+    f"https://api.data.gov.in/resource/{DATA_GOV_IN_RESOURCE_ID}",
+).strip()
 
 _RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 _REQUIRED_FIELDS: tuple[str, ...] = (
