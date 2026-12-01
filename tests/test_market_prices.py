@@ -578,6 +578,32 @@ class TestRepository:
         assert row["price_unit_raw"] is None
         assert migrate_database(conn) == []
 
+    def test_upsert_persists_missing_optional_min_and_max_prices(self) -> None:
+        conn = _fresh_conn()
+        _seed_market_and_crop(conn)
+        repo = MandiPriceRepository(conn)
+        price = NormalizedMandiPrice(
+            **{
+                **self._make_price().model_dump(),
+                "min_price_inr_per_quintal": None,
+                "max_price_inr_per_quintal": None,
+                "min_price_inr_per_kg": None,
+                "max_price_inr_per_kg": None,
+            }
+        )
+        rowid = repo.upsert(price)
+        assert rowid is not None
+        row = conn.execute(
+            "SELECT min_price_inr_per_kg, max_price_inr_per_kg, "
+            "min_price_inr_per_quintal, max_price_inr_per_quintal "
+            "FROM mandi_prices WHERE price_id=?",
+            (rowid,),
+        ).fetchone()
+        assert row["min_price_inr_per_kg"] is None
+        assert row["max_price_inr_per_kg"] is None
+        assert row["min_price_inr_per_quintal"] is None
+        assert row["max_price_inr_per_quintal"] is None
+
     def test_different_grades_stored_separately(self) -> None:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
@@ -892,6 +918,63 @@ class TestSchemaRegression:
         }
         for col in required:
             assert col in cols, f"Column {col!r} missing from mandi_prices"
+
+    def test_legacy_mandi_prices_migration_makes_optional_bounds_nullable(self) -> None:
+        from harvestshield.db.schema import migrate_database
+
+        conn = _fresh_conn()
+        _seed_market_and_crop(conn)
+        repo = MandiPriceRepository(conn)
+        original_id = repo.upsert(TestRepository()._make_price())
+        assert original_id is not None
+
+        # Replace the current table with a representative legacy table whose
+        # optional min/max columns still carry NOT NULL constraints.
+        conn.execute("""
+            CREATE TABLE mandi_prices_legacy (
+                price_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                market_id TEXT NOT NULL,
+                crop_id TEXT NOT NULL,
+                variety TEXT NOT NULL,
+                grade TEXT NOT NULL,
+                arrival_date TEXT NOT NULL,
+                min_price_inr_per_kg REAL NOT NULL,
+                modal_price_inr_per_kg REAL NOT NULL,
+                max_price_inr_per_kg REAL NOT NULL,
+                source_type TEXT NOT NULL,
+                fetched_at TEXT NOT NULL,
+                min_price_inr_per_quintal REAL NULL,
+                modal_price_inr_per_quintal REAL NULL,
+                max_price_inr_per_quintal REAL NULL,
+                price_unit_raw TEXT NULL,
+                UNIQUE (market_id, crop_id, variety, grade, arrival_date, source_type)
+            )
+        """)
+        conn.execute("""
+            INSERT INTO mandi_prices_legacy
+            SELECT price_id, market_id, crop_id, variety, grade, arrival_date,
+                   min_price_inr_per_kg, modal_price_inr_per_kg, max_price_inr_per_kg,
+                   source_type, fetched_at, min_price_inr_per_quintal,
+                   modal_price_inr_per_quintal, max_price_inr_per_quintal, price_unit_raw
+            FROM mandi_prices
+        """)
+        conn.execute("DROP TABLE mandi_prices")
+        conn.execute("ALTER TABLE mandi_prices_legacy RENAME TO mandi_prices")
+
+        applied = migrate_database(conn)
+        assert "mandi_prices.optional_price_bounds_nullable" in applied
+        columns = {
+            row["name"]: row
+            for row in conn.execute("PRAGMA table_info(mandi_prices)").fetchall()
+        }
+        assert columns["min_price_inr_per_kg"]["notnull"] == 0
+        assert columns["max_price_inr_per_kg"]["notnull"] == 0
+        row = conn.execute(
+            "SELECT price_id, modal_price_inr_per_kg FROM mandi_prices"
+        ).fetchone()
+        assert row["price_id"] == original_id
+        assert row["modal_price_inr_per_kg"] == pytest.approx(10.0)
+        assert migrate_database(conn) == []
 
     def test_migrate_database_is_idempotent(self) -> None:
         """Running migrate_database twice must not raise or add duplicate columns."""
