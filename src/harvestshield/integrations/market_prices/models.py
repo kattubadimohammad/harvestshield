@@ -120,7 +120,7 @@ class NormalizedMandiPrice(BaseModel):
     # Original prices in INR/quintal (preserved verbatim from API)
     min_price_inr_per_quintal: float | None = None
     max_price_inr_per_quintal: float | None = None
-    modal_price_inr_per_quintal: float             # required; never None for a valid record
+    modal_price_inr_per_quintal: float | None = None  # None for legacy rows whose raw source value was not stored
 
     # Normalised prices in INR/kg (computed: original / 100)
     min_price_inr_per_kg: float | None = None
