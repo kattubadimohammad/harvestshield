@@ -21,6 +21,7 @@ HTTP 429, 500, 502, 503, 504 trigger a bounded exponential-backoff retry up to
 from __future__ import annotations
 
 import time
+from urllib.parse import quote, quote_plus
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -206,18 +207,10 @@ class DataGovMandiClient:
             filters.append(f"district:{district}")
         if market:
             filters.append(f"market:{market}")
-        if filters:
-            params["filters[" + "],[".join(
-                f.split(":")[0] + "]" for f in filters
-            ) + ""] = ""  # placeholder – real filter built below
-            # Reset and use proper param format
-            del params["filters[" + "],[".join(
-                f.split(":")[0] + "]" for f in filters
-            ) + ""]
-            # data.gov.in filter syntax: filters[field]=value as separate params
-            for filt in filters:
-                fname, fval = filt.split(":", 1)
-                params[f"filters[{fname}]"] = fval
+        # data.gov.in filter syntax: filters[field]=value as separate params.
+        for filt in filters:
+            fname, fval = filt.split(":", 1)
+            params[f"filters[{fname}]"] = fval
 
         raw_json = self._get_with_retry(params)
         return self._parse_records(raw_json)
@@ -241,8 +234,9 @@ class DataGovMandiClient:
                 )
                 continue
             except requests.ConnectionError as exc:
+                safe_error = self._redact_secret(str(exc))
                 last_exc = MarketPriceApiError(
-                    f"data.gov.in connection error: {exc} "
+                    f"data.gov.in connection error: {safe_error} "
                     f"(attempt {attempt + 1}/{self._config.max_retries + 1})"
                 )
                 continue
@@ -265,15 +259,17 @@ class DataGovMandiClient:
                 )
                 continue
             if not resp.ok:
+                safe_body = self._redact_secret(resp.text[:200])
                 raise MarketPriceApiError(
-                    f"data.gov.in HTTP {resp.status_code}: {resp.text[:200]}"
+                    f"data.gov.in HTTP {resp.status_code}: {safe_body}"
                 )
 
             try:
                 return resp.json()
             except ValueError as exc:
+                safe_error = self._redact_secret(str(exc))
                 raise MarketPriceValidationError(
-                    f"data.gov.in returned invalid JSON: {exc}"
+                    f"data.gov.in returned invalid JSON: {safe_error}"
                 ) from exc
 
         # All retries exhausted
@@ -282,6 +278,18 @@ class DataGovMandiClient:
         if isinstance(last_exc, MarketPriceTimeoutError):
             raise last_exc
         raise last_exc or MarketPriceApiError("Unknown error — all retries exhausted.")
+
+    def _redact_secret(self, value: str) -> str:
+        """Remove raw and URL-encoded API-key forms from diagnostic text."""
+        safe = value
+        for secret_form in {
+            self._config.api_key,
+            quote(self._config.api_key, safe=""),
+            quote_plus(self._config.api_key),
+        }:
+            if secret_form:
+                safe = safe.replace(secret_form, "***REDACTED***")
+        return safe
 
     def _parse_records(self, payload: dict) -> list[RawMandiRecord]:
         """Extract and validate individual mandi records from an API response payload."""
