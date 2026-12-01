@@ -20,6 +20,7 @@ What this module does NOT do
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import math
 from typing import Literal
 
 from harvestshield.integrations.market_prices.exceptions import MarketPriceValidationError
@@ -71,6 +72,8 @@ def _validate_prices(
     "free" produce.  Missing min/max are permitted (data.gov.in sometimes
     omits them).
     """
+    if not math.isfinite(modal_q) or (min_q is not None and not math.isfinite(min_q)) or (max_q is not None and not math.isfinite(max_q)):
+        return "non_finite_price"
     if modal_q <= 0.0:
         return "zero_modal_price"
     if min_q is not None and min_q < 0.0:
