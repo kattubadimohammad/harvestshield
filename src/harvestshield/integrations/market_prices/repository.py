@@ -20,7 +20,8 @@ Freshness thresholds (defaults, overridable via AppConfig)
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timezone
+from zoneinfo import ZoneInfo
 from typing import Literal
 
 from harvestshield.integrations.market_prices.exceptions import (
@@ -41,15 +42,31 @@ def _now_utc() -> datetime:
 
 
 def _classify_freshness(
-    fetched_at_utc: datetime,
+    arrival_date_iso: str,
     *,
     now_utc: datetime,
     fresh_ttl_hours: float,
     stale_ttl_hours: float,
 ) -> PriceFreshnessStatus:
-    if fetched_at_utc.tzinfo is None:
-        fetched_at_utc = fetched_at_utc.replace(tzinfo=timezone.utc)
-    age_hours = (now_utc - fetched_at_utc).total_seconds() / 3600.0
+    """Classify age from source arrival_date, anchored at 00:00 Asia/Kolkata.
+
+    data.gov.in supplies a calendar date, not an observation time. Using the
+    start of that local date is conservative and avoids inventing a time.
+    """
+    try:
+        source_date = date.fromisoformat(arrival_date_iso)
+    except (TypeError, ValueError):
+        return "invalid"
+    if now_utc.tzinfo is None:
+        raise ValueError("now_utc must be timezone-aware")
+    observed_at = datetime.combine(
+        source_date, time.min, tzinfo=ZoneInfo("Asia/Kolkata")
+    )
+    age_hours = (
+        now_utc.astimezone(timezone.utc) - observed_at.astimezone(timezone.utc)
+    ).total_seconds() / 3600.0
+    if age_hours < 0:
+        return "invalid"
     if age_hours <= fresh_ttl_hours:
         return "fresh"
     if age_hours <= stale_ttl_hours:
@@ -76,52 +93,50 @@ class MandiPriceRepository:
     # ------------------------------------------------------------------
 
     def upsert(self, price: NormalizedMandiPrice) -> int | None:
-        """Insert or ignore a normalised price record.
-
-        Uses INSERT OR IGNORE to respect the UNIQUE constraint without
-        raising.  Returns the rowid of the inserted row, or None if the
-        row already existed (duplicate).
-
-        Note: existing rows are intentionally NOT updated.  AGMARKNET
-        daily prices for a given (market, crop, variety, grade, date)
-        should be stable; re-fetching the same record is treated as a
-        no-op to preserve the original provenance timestamp.
-        """
+        """Insert or update one logical source observation and refresh provenance."""
         if price.market_id is None or price.crop_id is None:
-            # Cannot persist without both FK references
             return None
-
-        fetch_ts = price.fetch_timestamp_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        fetch_ts = price.fetch_timestamp_utc.astimezone(timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
         with self._conn:
-            cur = self._conn.execute(
+            self._conn.execute(
                 """
-                INSERT OR IGNORE INTO mandi_prices (
-                    market_id,
-                    crop_id,
-                    variety,
-                    grade,
-                    arrival_date,
-                    min_price_inr_per_kg,
-                    modal_price_inr_per_kg,
-                    max_price_inr_per_kg,
-                    source_type,
-                    fetched_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO mandi_prices (
+                    market_id, crop_id, variety, grade, arrival_date,
+                    min_price_inr_per_kg, modal_price_inr_per_kg,
+                    max_price_inr_per_kg, source_type, fetched_at,
+                    min_price_inr_per_quintal, modal_price_inr_per_quintal,
+                    max_price_inr_per_quintal, price_unit_raw
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (market_id, crop_id, variety, grade, arrival_date, source_type)
+                DO UPDATE SET
+                    min_price_inr_per_kg = excluded.min_price_inr_per_kg,
+                    modal_price_inr_per_kg = excluded.modal_price_inr_per_kg,
+                    max_price_inr_per_kg = excluded.max_price_inr_per_kg,
+                    fetched_at = excluded.fetched_at,
+                    min_price_inr_per_quintal = excluded.min_price_inr_per_quintal,
+                    modal_price_inr_per_quintal = excluded.modal_price_inr_per_quintal,
+                    max_price_inr_per_quintal = excluded.max_price_inr_per_quintal,
+                    price_unit_raw = excluded.price_unit_raw
                 """,
                 (
-                    price.market_id,
-                    price.crop_id,
-                    price.variety,
-                    price.grade,
-                    price.arrival_date_iso,
-                    price.min_price_inr_per_kg,
-                    price.modal_price_inr_per_kg,
-                    price.max_price_inr_per_kg,
-                    _SOURCE_TYPE,
-                    fetch_ts,
+                    price.market_id, price.crop_id, price.variety, price.grade,
+                    price.arrival_date_iso, price.min_price_inr_per_kg,
+                    price.modal_price_inr_per_kg, price.max_price_inr_per_kg,
+                    _SOURCE_TYPE, fetch_ts, price.min_price_inr_per_quintal,
+                    price.modal_price_inr_per_quintal, price.max_price_inr_per_quintal,
+                    price.price_unit_raw,
                 ),
             )
-        return cur.lastrowid if cur.rowcount > 0 else None
+            row = self._conn.execute(
+                """SELECT price_id FROM mandi_prices
+                   WHERE market_id=? AND crop_id=? AND variety=? AND grade=?
+                     AND arrival_date=? AND source_type=?""",
+                (price.market_id, price.crop_id, price.variety, price.grade,
+                 price.arrival_date_iso, _SOURCE_TYPE),
+            ).fetchone()
+        return int(row["price_id"]) if row else None
 
     def upsert_many(self, prices: list[NormalizedMandiPrice]) -> list[int]:
         """Upsert a batch of prices; returns list of inserted rowids (None values excluded)."""
@@ -160,7 +175,9 @@ class MandiPriceRepository:
             SELECT
                 market_id, crop_id, variety, grade, arrival_date,
                 min_price_inr_per_kg, modal_price_inr_per_kg,
-                max_price_inr_per_kg, fetched_at
+                max_price_inr_per_kg, fetched_at,
+                min_price_inr_per_quintal, modal_price_inr_per_quintal,
+                max_price_inr_per_quintal, price_unit_raw
             FROM mandi_prices
             WHERE market_id = ?
               AND crop_id   = ?
@@ -176,7 +193,7 @@ class MandiPriceRepository:
 
         fetched_at = _parse_fetched_at(row["fetched_at"])
         freshness = _classify_freshness(
-            fetched_at,
+            row["arrival_date"],
             now_utc=now_utc,
             fresh_ttl_hours=self._fresh_ttl_hours,
             stale_ttl_hours=self._stale_ttl_hours,
@@ -194,13 +211,10 @@ class MandiPriceRepository:
             commodity_mapping_status="matched",
             arrival_date_raw=row["arrival_date"],
             arrival_date_iso=row["arrival_date"],
-            min_price_inr_per_quintal=None,
-            max_price_inr_per_quintal=None,
-            modal_price_inr_per_quintal=(
-                row["modal_price_inr_per_kg"] * 100.0
-                if row["modal_price_inr_per_kg"] is not None
-                else 0.0
-            ),
+            min_price_inr_per_quintal=row["min_price_inr_per_quintal"],
+            max_price_inr_per_quintal=row["max_price_inr_per_quintal"],
+            modal_price_inr_per_quintal=row["modal_price_inr_per_quintal"],
+            price_unit_raw=row["price_unit_raw"] or "unknown_legacy_unit",
             min_price_inr_per_kg=row["min_price_inr_per_kg"],
             max_price_inr_per_kg=row["max_price_inr_per_kg"],
             modal_price_inr_per_kg=row["modal_price_inr_per_kg"],
@@ -217,7 +231,7 @@ class MandiPriceRepository:
         if now_utc is None:
             now_utc = _now_utc()
         return _classify_freshness(
-            price.fetch_timestamp_utc,
+            price.arrival_date_iso,
             now_utc=now_utc,
             fresh_ttl_hours=self._fresh_ttl_hours,
             stale_ttl_hours=self._stale_ttl_hours,
