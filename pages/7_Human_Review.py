@@ -126,9 +126,15 @@ choices = ["Manual override", "Reject assessment"]
 if can_accept:
     choices.insert(0, "Accept AI proposal unchanged")
 
+reviewer = st.text_input("Reviewer ID", placeholder="Enter your configured reviewer ID")
+reviewer_passphrase = st.text_input("Reviewer passphrase", type="password")
+if st.button("Verify reviewer credentials"):
+    if verify_reviewer_credentials(reviewer, reviewer_passphrase, reviewer_credentials):
+        st.success("Reviewer credentials verified. No review decision has been saved.")
+    else:
+        st.error("Reviewer credentials are invalid or reviewer access is not configured.")
+
 with st.form("human_review_form"):
-    reviewer = st.text_input("Reviewer ID", placeholder="Enter your configured reviewer ID")
-    reviewer_passphrase = st.text_input("Reviewer passphrase", type="password")
     decision_label = st.selectbox("Review decision", choices)
     if decision_label == "Accept AI proposal unchanged":
         proposed = float(batch["ai_quality_factor"])
