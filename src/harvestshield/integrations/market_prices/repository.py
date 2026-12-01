@@ -181,11 +181,12 @@ class MandiPriceRepository:
             FROM mandi_prices
             WHERE market_id = ?
               AND crop_id   = ?
+              AND grade = ?
               AND source_type = ?
             ORDER BY arrival_date DESC, fetched_at DESC
             LIMIT 1
             """,
-            (market_id, crop_id, _SOURCE_TYPE),
+            (market_id, crop_id, grade, _SOURCE_TYPE),
         ).fetchone()
 
         if row is None:
