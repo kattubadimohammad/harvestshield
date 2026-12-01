@@ -833,6 +833,8 @@ class TestSchemaRegression:
             "price_id", "market_id", "crop_id", "variety", "grade",
             "arrival_date", "min_price_inr_per_kg", "modal_price_inr_per_kg",
             "max_price_inr_per_kg", "source_type", "fetched_at",
+            "min_price_inr_per_quintal", "modal_price_inr_per_quintal",
+            "max_price_inr_per_quintal", "price_unit_raw",
         }
         for col in required:
             assert col in cols, f"Column {col!r} missing from mandi_prices"
