@@ -99,6 +99,10 @@ class NormalizedMandiPrice(BaseModel):
     # Provenance
     source_name: str = DATA_GOV_IN_SOURCE_NAME
     resource_id: str = DATA_GOV_IN_RESOURCE_ID
+    source_identifier: str = DATA_GOV_IN_RESOURCE_ID
+    source_endpoint: str = (
+        "https://api.data.gov.in/resource/9ef84268-d588-465a-a308-a864a43d0070"
+    )
 
     # Location (populated by normaliser from raw API records; may be empty
     # when reconstructed from DB rows where location is tracked via FK joins)
@@ -163,6 +167,8 @@ class NormalizedMandiPrice(BaseModel):
         return {
             "source_name": self.source_name,
             "resource_id": self.resource_id,
+            "source_identifier": self.source_identifier,
+            "source_endpoint": self.source_endpoint,
             "state": self.state,
             "district": self.district,
             "agmarknet_market_name": self.agmarknet_market_name,
