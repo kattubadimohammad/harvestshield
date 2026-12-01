@@ -5,6 +5,15 @@ Architecture V2.1.4 — Milestone 5.
 
 from __future__ import annotations
 
+
+from harvestshield.integrations.market_prices.agmarknet_v2_client import (
+    AGMARKNET_V2_PRICE_UNIT,
+    AGMARKNET_V2_SOURCE_NAME,
+    AgmarknetV2Client,
+    AgmarknetV2Market,
+    AgmarknetV2PriceObservation,
+)
+
 from harvestshield.integrations.market_prices.data_gov_client import (
     DataGovClientConfig,
     DataGovMandiClient,
@@ -47,6 +56,11 @@ __all__ = [
     "DATA_GOV_IN_RESOURCE_ID",
     "DATA_GOV_IN_SOURCE_NAME",
     # Client
+    "AgmarknetV2Client",
+    "AgmarknetV2Market",
+    "AgmarknetV2PriceObservation",
+    "AGMARKNET_V2_SOURCE_NAME",
+    "AGMARKNET_V2_PRICE_UNIT",
     "DataGovClientConfig",
     "DataGovMandiClient",
     # Normalizer
