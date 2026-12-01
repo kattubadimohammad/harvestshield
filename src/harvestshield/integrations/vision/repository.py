@@ -154,6 +154,10 @@ def apply_human_vision_review(
     ).fetchone()
     if existing is None:
         raise KeyError(f"Batch not found: {batch_id!r}")
+    if existing["human_review_status"] != "pending_review":
+        raise ValueError("This batch has already been reviewed; review decisions are immutable.")
+    if not existing["ai_assessment_json"]:
+        raise ValueError("No persisted AI assessment is available for human review.")
 
     if review.decision == "accept_unmodified":
         proposed_q = existing["ai_quality_factor"]
@@ -206,7 +210,7 @@ def apply_human_vision_review(
                     human_review_notes = ?,
                     human_reviewed_at = ?,
                     human_override_used = ?
-                WHERE batch_id = ?
+                WHERE batch_id = ? AND human_review_status = 'pending_review' AND ai_assessment_id IS NOT NULL
                 """,
                 (
                     review_status,
@@ -228,7 +232,7 @@ def apply_human_vision_review(
                     human_override_used = ?,
                     effective_quality_factor = ?,
                     ai_defect_severity = ?
-                WHERE batch_id = ?
+                WHERE batch_id = ? AND human_review_status = 'pending_review' AND ai_assessment_id IS NOT NULL
                 """,
                 (
                     review_status,
