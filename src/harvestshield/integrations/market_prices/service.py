@@ -79,6 +79,8 @@ class MandiPriceService:
         *,
         market_id: str,
         crop_id: str,
+        grade: str = "FAQ",
+        variety: str | None = None,
         now_utc: datetime | None = None,
     ) -> NormalizedMandiPrice:
         """Return a usable NormalizedMandiPrice for the given market/crop pair.
@@ -96,6 +98,8 @@ class MandiPriceService:
         price = self._repo.get_latest_price(
             market_id=market_id,
             crop_id=crop_id,
+            grade=grade,
+            variety=variety,
             now_utc=now_utc,
         )
 
@@ -130,6 +134,8 @@ class MandiPriceService:
         *,
         market_id: str,
         crop_id: str,
+        grade: str = "FAQ",
+        variety: str | None = None,
         now_utc: datetime | None = None,
     ) -> MarketQuoteInput:
         """Build the optimizer's validated INR/kg quote from a fresh/usable stored record.
@@ -139,7 +145,8 @@ class MandiPriceService:
         fail closed; no market data is fabricated.
         """
         price = self.get_market_price_for_optimizer(
-            market_id=market_id, crop_id=crop_id, now_utc=now_utc
+            market_id=market_id, crop_id=crop_id, grade=grade,
+            variety=variety, now_utc=now_utc
         )
         market = self._conn.execute(
             """
