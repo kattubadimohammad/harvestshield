@@ -282,8 +282,12 @@ class MandiPriceService:
                 market=agmarknet_market_name,
             )
 
+            allowed_commodities = {name.strip().casefold() for name in commodity_names}
             for raw in raw_records:
                 # API filters are not a substitute for identity validation.
+                # Do not label a different source commodity as the requested crop.
+                if raw.commodity.strip().casefold() not in allowed_commodities:
+                    continue
                 # Only persist records that match the verified registry tuple.
                 if market_id is not None and (
                     raw.state.strip().casefold() != state.strip().casefold()
