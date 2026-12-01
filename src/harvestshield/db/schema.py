@@ -144,6 +144,9 @@ CREATE TABLE IF NOT EXISTS mandi_prices (
     modal_price_inr_per_quintal REAL NULL,
     max_price_inr_per_quintal REAL NULL,
     price_unit_raw TEXT NULL,
+    source_name TEXT NULL,
+    source_identifier TEXT NULL,
+    source_endpoint TEXT NULL,
     UNIQUE (market_id, crop_id, variety, grade, arrival_date, source_type)
 );
 
@@ -428,6 +431,9 @@ def _make_mandi_price_bounds_nullable(conn: sqlite3.Connection) -> bool:
                 modal_price_inr_per_quintal REAL NULL,
                 max_price_inr_per_quintal REAL NULL,
                 price_unit_raw TEXT NULL,
+                source_name TEXT NULL,
+                source_identifier TEXT NULL,
+                source_endpoint TEXT NULL,
                 UNIQUE (market_id, crop_id, variety, grade, arrival_date, source_type)
             );
         """)
@@ -436,13 +442,15 @@ def _make_mandi_price_bounds_nullable(conn: sqlite3.Connection) -> bool:
                 price_id, market_id, crop_id, variety, grade, arrival_date,
                 min_price_inr_per_kg, modal_price_inr_per_kg, max_price_inr_per_kg,
                 source_type, fetched_at, min_price_inr_per_quintal,
-                modal_price_inr_per_quintal, max_price_inr_per_quintal, price_unit_raw
+                modal_price_inr_per_quintal, max_price_inr_per_quintal,
+                price_unit_raw, source_name, source_identifier, source_endpoint
             )
             SELECT
                 price_id, market_id, crop_id, variety, grade, arrival_date,
                 min_price_inr_per_kg, modal_price_inr_per_kg, max_price_inr_per_kg,
                 source_type, fetched_at, min_price_inr_per_quintal,
-                modal_price_inr_per_quintal, max_price_inr_per_quintal, price_unit_raw
+                modal_price_inr_per_quintal, max_price_inr_per_quintal, price_unit_raw,
+                source_name, source_identifier, source_endpoint
             FROM mandi_prices;
         """)
         conn.execute("DROP TABLE mandi_prices;")
@@ -462,6 +470,9 @@ def migrate_database(conn: sqlite3.Connection) -> list[str]:
         ("modal_price_inr_per_quintal", "REAL NULL"),
         ("max_price_inr_per_quintal", "REAL NULL"),
         ("price_unit_raw", "TEXT NULL"),
+        ("source_name", "TEXT NULL"),
+        ("source_identifier", "TEXT NULL"),
+        ("source_endpoint", "TEXT NULL"),
     )
     migrations: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("harvest_batches", _HARVEST_BATCHES_MIGRATIONS),
@@ -477,6 +488,24 @@ def migrate_database(conn: sqlite3.Connection) -> list[str]:
                     applied.append(f"{table_name}.{col_name}")
     if _make_mandi_price_bounds_nullable(conn):
         applied.append("mandi_prices.optional_price_bounds_nullable")
+    # Existing API observations predate the AGMARKNET 2.0 adapter and were
+    # ingested through the data.gov.in resource. Preserve that known provenance.
+    with conn:
+        conn.execute(
+            """
+            UPDATE mandi_prices
+            SET source_name = COALESCE(source_name, ?),
+                source_identifier = COALESCE(source_identifier, ?),
+                source_endpoint = COALESCE(source_endpoint, ?)
+            WHERE source_type = 'observed_agmarknet_api'
+              AND source_name IS NULL
+            """,
+            (
+                "Directorate of Marketing and Inspection — data.gov.in Current Daily Price Dataset",
+                "9ef84268-d588-465a-a308-a864a43d0070",
+                "https://api.data.gov.in/resource/9ef84268-d588-465a-a308-a864a43d0070",
+            ),
+        )
     return applied
 
 
