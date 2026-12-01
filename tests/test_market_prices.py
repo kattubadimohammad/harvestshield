@@ -333,6 +333,32 @@ class TestClientErrorHandling:
         records = client.fetch_prices()
         assert len(records) == 1
 
+    def test_connection_error_redacts_api_key(self) -> None:
+        from harvestshield.integrations.market_prices.exceptions import MarketPriceApiError
+
+        session = MagicMock()
+        session.get.side_effect = requests.ConnectionError(
+            "failed request https://api.example/?api-key=test-api-key-do-not-use"
+        )
+        client = _make_client(session=session, max_retries=0)
+        with pytest.raises(MarketPriceApiError) as exc_info:
+            client.fetch_prices()
+        assert "test-api-key-do-not-use" not in str(exc_info.value)
+        assert "***REDACTED***" in str(exc_info.value)
+
+    def test_http_error_body_redacts_api_key(self) -> None:
+        from harvestshield.integrations.market_prices.exceptions import MarketPriceApiError
+
+        response = _mock_response(500)
+        response.text = "upstream echoed test-api-key-do-not-use"
+        session = MagicMock()
+        session.get.return_value = response
+        client = _make_client(session=session, max_retries=0)
+        with pytest.raises(MarketPriceApiError) as exc_info:
+            client.fetch_prices()
+        assert "test-api-key-do-not-use" not in str(exc_info.value)
+        assert "***REDACTED***" in str(exc_info.value)
+
 
 # ===========================================================================
 # TEST CLASS 3: Normalizer — validation, conversion, mapping, date parsing
