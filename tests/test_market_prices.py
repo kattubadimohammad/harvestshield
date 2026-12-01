@@ -884,6 +884,17 @@ class TestService:
         with pytest.raises(RuntimeError, match="no DataGovMandiClient"):
             svc.fetch_and_store_prices(crop_id="tomato_firm_ripe")
 
+    def test_fetch_and_store_requires_market_id(self) -> None:
+        conn = _fresh_conn()
+        session = MagicMock()
+        svc = MandiPriceService(conn, client=_make_client(session=session))
+
+        with pytest.raises(MarketPriceUnavailableError, match="verified market_id is required"):
+            svc.fetch_and_store_prices(crop_id="tomato_firm_ripe")
+
+        session.get.assert_not_called()
+        assert conn.execute("SELECT COUNT(*) FROM mandi_prices").fetchone()[0] == 0
+
     def test_fetch_and_store_persists_valid_records(self) -> None:
         """fetch_and_store_prices normalises and persists fetched records."""
         conn = _fresh_conn()
