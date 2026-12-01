@@ -233,6 +233,45 @@ class MandiPriceService:
         if not commodity_names:
             return []
 
+        # A database market_id is a trusted mapping only when its registry row
+        # is verified. Never attach a broad API result set to one market_id.
+        if market_id is not None:
+            market = self._conn.execute(
+                """
+                SELECT state, district, agmarknet_market_name, is_verified
+                FROM market_locations
+                WHERE market_id = ?
+                """,
+                (market_id,),
+            ).fetchone()
+            if market is None or not market["is_verified"]:
+                raise MarketPriceUnavailableError(
+                    f"Market {market_id!r} is missing or not verified; "
+                    "refusing to store API prices against it."
+                )
+
+            registry_filters = {
+                "state": market["state"],
+                "district": market["district"],
+                "agmarknet_market_name": market["agmarknet_market_name"],
+            }
+            supplied_filters = {
+                "state": state,
+                "district": district,
+                "agmarknet_market_name": agmarknet_market_name,
+            }
+            for field, supplied in supplied_filters.items():
+                expected = registry_filters[field]
+                if supplied is not None and supplied.strip().casefold() != expected.strip().casefold():
+                    raise MarketPriceUnavailableError(
+                        f"Supplied {field} does not match verified market_id={market_id!r}; "
+                        "refusing to associate prices with the wrong market."
+                    )
+
+            state = market["state"]
+            district = market["district"]
+            agmarknet_market_name = market["agmarknet_market_name"]
+
         stored: list[NormalizedMandiPrice] = []
 
         for commodity in commodity_names:
@@ -244,6 +283,15 @@ class MandiPriceService:
             )
 
             for raw in raw_records:
+                # API filters are not a substitute for identity validation.
+                # Only persist records that match the verified registry tuple.
+                if market_id is not None and (
+                    raw.state.strip().casefold() != state.strip().casefold()
+                    or raw.district.strip().casefold() != district.strip().casefold()
+                    or raw.market.strip().casefold() != agmarknet_market_name.strip().casefold()
+                ):
+                    continue
+
                 price = normalise_record(
                     raw,
                     fetch_timestamp_utc=fetch_timestamp_utc,
