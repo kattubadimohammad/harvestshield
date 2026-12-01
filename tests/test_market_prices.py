@@ -512,19 +512,41 @@ class TestRepository:
         price = self._make_price()
         rowid = repo.upsert(price)
         assert rowid is not None and rowid > 0
+        row = conn.execute(
+            "SELECT modal_price_inr_per_quintal, price_unit_raw, "
+            "modal_price_inr_per_kg FROM mandi_prices WHERE price_id=?",
+            (rowid,),
+        ).fetchone()
+        assert row["modal_price_inr_per_quintal"] == pytest.approx(1000.0)
+        assert row["price_unit_raw"] == "INR/quintal"
+        assert row["modal_price_inr_per_kg"] == pytest.approx(10.0)
 
-    def test_duplicate_upsert_is_ignored(self) -> None:
+    def test_duplicate_upsert_refreshes_existing_record(self) -> None:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
         repo = MandiPriceRepository(conn)
         price = self._make_price()
         rowid1 = repo.upsert(price)
-        rowid2 = repo.upsert(price)
+        updated = NormalizedMandiPrice(
+            **{
+                **price.model_dump(),
+                "modal_price_inr_per_quintal": 1234.567,
+                "modal_price_inr_per_kg": 12.34567,
+                "fetch_timestamp_utc": self._NOW + timedelta(hours=1),
+            }
+        )
+        rowid2 = repo.upsert(updated)
         assert rowid1 is not None
-        assert rowid2 is None  # second insert was ignored
+        assert rowid2 == rowid1
 
-        rows = conn.execute("SELECT COUNT(*) as n FROM mandi_prices").fetchone()
+        rows = conn.execute(
+            "SELECT COUNT(*) AS n, modal_price_inr_per_quintal, "
+            "modal_price_inr_per_kg, fetched_at FROM mandi_prices"
+        ).fetchone()
         assert rows["n"] == 1
+        assert rows["modal_price_inr_per_quintal"] == pytest.approx(1234.567)
+        assert rows["modal_price_inr_per_kg"] == pytest.approx(12.34567)
+        assert rows["fetched_at"] == "2026-11-29T09:00:00Z"
 
     def test_different_grades_stored_separately(self) -> None:
         conn = _fresh_conn()
@@ -571,26 +593,32 @@ class TestRepository:
         result = repo.get_latest_price(market_id="mkt_pune", crop_id="tomato_firm_ripe")
         assert result is None
 
-    def test_freshness_classification_fresh(self) -> None:
-        fetched = self._NOW - timedelta(hours=10)
-        status = _classify_freshness(
-            fetched, now_utc=self._NOW, fresh_ttl_hours=48.0, stale_ttl_hours=168.0
-        )
-        assert status == "fresh"
+    def test_freshness_classification_uses_source_arrival_date(self) -> None:
+        now = datetime(2026, 11, 29, 18, 30, 0, tzinfo=timezone.utc)
+        assert _classify_freshness("2026-11-28", now_utc=now,
+            fresh_ttl_hours=48.0, stale_ttl_hours=168.0) == "fresh"
 
-    def test_freshness_classification_usable(self) -> None:
-        fetched = self._NOW - timedelta(hours=72)
-        status = _classify_freshness(
-            fetched, now_utc=self._NOW, fresh_ttl_hours=48.0, stale_ttl_hours=168.0
-        )
-        assert status == "usable"
+    def test_freshness_classification_usable_after_48_hours(self) -> None:
+        now = datetime(2026, 11, 29, 19, 30, 0, tzinfo=timezone.utc)
+        assert _classify_freshness("2026-11-28", now_utc=now,
+            fresh_ttl_hours=48.0, stale_ttl_hours=168.0) == "usable"
 
-    def test_freshness_classification_stale(self) -> None:
-        fetched = self._NOW - timedelta(hours=200)
-        status = _classify_freshness(
-            fetched, now_utc=self._NOW, fresh_ttl_hours=48.0, stale_ttl_hours=168.0
-        )
-        assert status == "stale"
+    def test_freshness_classification_stale_after_seven_days(self) -> None:
+        now = datetime(2026, 12, 5, 0, 1, 0, tzinfo=timezone.utc)
+        assert _classify_freshness("2026-11-28", now_utc=now,
+            fresh_ttl_hours=48.0, stale_ttl_hours=168.0) == "stale"
+
+    def test_old_source_record_fetched_just_now_remains_stale(self) -> None:
+        now = datetime(2026, 12, 6, 0, 0, 0, tzinfo=timezone.utc)
+        assert _classify_freshness("2026-11-28", now_utc=now,
+            fresh_ttl_hours=48.0, stale_ttl_hours=168.0) == "stale"
+
+    def test_invalid_or_future_arrival_date_is_invalid(self) -> None:
+        now = datetime(2026, 11, 29, 8, 0, 0, tzinfo=timezone.utc)
+        assert _classify_freshness("not-a-date", now_utc=now,
+            fresh_ttl_hours=48.0, stale_ttl_hours=168.0) == "invalid"
+        assert _classify_freshness("2026-12-01", now_utc=now,
+            fresh_ttl_hours=48.0, stale_ttl_hours=168.0) == "invalid"
 
     def test_upsert_without_market_id_or_crop_id_returns_none(self) -> None:
         conn = _fresh_conn()
@@ -711,6 +739,33 @@ class TestService:
         msg = str(exc_info.value)
         assert "stale" in msg.lower()
         assert "never fabricating" in msg
+
+    def test_optimizer_adapter_builds_quote_with_provenance(self) -> None:
+        conn = _fresh_conn()
+        _seed_market_and_crop(conn)
+        conn.execute("UPDATE market_locations SET is_verified=1 WHERE market_id='mkt_pune'")
+        repo = MandiPriceRepository(conn)
+        repo.upsert(self._make_price())
+        svc = MandiPriceService(conn, repository=repo)
+        quote = svc.get_market_quote_input_for_optimizer(
+            market_id="mkt_pune", crop_id="tomato_firm_ripe", now_utc=self._NOW
+        )
+        assert quote.modal_price_inr_per_kg == pytest.approx(10.0)
+        assert quote.base_price_source == "observed_agmarknet"
+        assert quote.price_observed_at == "2026-11-29"
+        assert quote.market_price_audit is not None
+        assert quote.market_price_audit["modal_price_inr_per_quintal"] == 1000.0
+
+    def test_optimizer_adapter_rejects_unverified_market(self) -> None:
+        conn = _fresh_conn()
+        _seed_market_and_crop(conn)
+        repo = MandiPriceRepository(conn)
+        repo.upsert(self._make_price())
+        svc = MandiPriceService(conn, repository=repo)
+        with pytest.raises(MarketPriceUnavailableError, match="not verified"):
+            svc.get_market_quote_input_for_optimizer(
+                market_id="mkt_pune", crop_id="tomato_firm_ripe", now_utc=self._NOW
+            )
 
     def test_fetch_and_store_requires_client(self) -> None:
         """fetch_and_store_prices raises RuntimeError when no client configured."""
