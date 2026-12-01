@@ -43,7 +43,7 @@ _DEFAULT_HEADERS = {
         "Chrome/135.0.0.0 Safari/537.36"
     ),
 }
-_DATE_KEY = re.compile(r"^\\d{4}-\\d{2}-\\d{2}$")
+_DATE_KEY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 @dataclass(frozen=True)
