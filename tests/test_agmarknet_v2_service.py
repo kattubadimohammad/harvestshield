@@ -134,3 +134,25 @@ def test_different_sources_do_not_overwrite_same_market_crop_date(tmp_path):
         "agmarknet-v2-public",
     }
     assert {row["modal_price_inr_per_kg"] for row in rows} == {10.0, 11.3}
+
+
+
+def test_optimizer_default_grade_can_retrieve_explicitly_ungraded_v2_price(tmp_path):
+    conn = _database(tmp_path)
+    client = FakeAgmarknetV2Client([_observation()])
+    service = MandiPriceService(conn, agmarknet_v2_client=client)
+    service.fetch_and_store_agmarknet_v2_prices(
+        crop_id="tomato_firm_ripe",
+        market_id="kolar",
+        fetch_timestamp_utc=datetime(2026, 11, 30, tzinfo=timezone.utc),
+    )
+
+    price = service.get_market_price_for_optimizer(
+        market_id="kolar",
+        crop_id="tomato_firm_ripe",
+        now_utc=datetime(2026, 11, 30, 12, tzinfo=timezone.utc),
+    )
+
+    assert price.grade == "Not reported"
+    assert price.modal_price_inr_per_kg == 11.3
+    assert price.source_identifier == "agmarknet-v2-public"
