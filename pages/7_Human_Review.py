@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
+from harvestshield.ui.reviewer_auth import verify_reviewer_credentials
+
 import streamlit as st
 
 from harvestshield.config import AppConfig
@@ -18,10 +20,21 @@ from harvestshield.integrations.vision.repository import (
 st.title("Human Review & Approval")
 st.write("Review the saved AI observations before the quality factor can influence dispatch planning.")
 st.warning(
-    "Only an authorized human reviewer should submit a decision. Accept unmodified is "
-    "available only when crop match and assessment safeguards pass. Manual override "
-    "requires a documented reason. Rejected batches remain blocked from dispatch."
+    "Reviewer ID and passphrase must match a locally configured reviewer credential. "
+    "Accept unmodified is available only when crop match and assessment safeguards pass. "
+    "Manual override requires a documented reason. Rejected batches remain blocked from dispatch."
 )
+
+try:
+    reviewer_credentials = dict(st.secrets.get("reviewers", {}))
+except Exception:
+    reviewer_credentials = {}
+
+if not reviewer_credentials:
+    st.error(
+        "Reviewer authentication is not configured. Add reviewer credential hashes to "
+        "your local .streamlit/secrets.toml file before submitting a review."
+    )
 
 config = AppConfig.from_env()
 conn = None
@@ -114,7 +127,8 @@ if can_accept:
     choices.insert(0, "Accept AI proposal unchanged")
 
 with st.form("human_review_form"):
-    reviewer = st.text_input("Reviewer ID", placeholder="Enter your approved reviewer ID")
+    reviewer = st.text_input("Reviewer ID", placeholder="Enter your configured reviewer ID")
+    reviewer_passphrase = st.text_input("Reviewer passphrase", type="password")
     decision_label = st.selectbox("Review decision", choices)
     if decision_label == "Accept AI proposal unchanged":
         proposed = float(batch["ai_quality_factor"])
@@ -141,6 +155,8 @@ with st.form("human_review_form"):
 
 if submitted:
     try:
+        if not verify_reviewer_credentials(reviewer, reviewer_passphrase, reviewer_credentials):
+            raise ValueError("Reviewer credentials are invalid or reviewer access is not configured.")
         decision = {
             "Accept AI proposal unchanged": "accept_unmodified",
             "Manual override": "manual_override",
@@ -172,6 +188,8 @@ if submitted:
         st.error("Review could not be saved. Check the local app logs.")
 
 st.caption(
-    "Review decisions are recorded with reviewer ID, UTC timestamp and notes. "
-    "A completed decision cannot be overwritten from this workflow. Rejection never applies the proposed quality factor."
+    "Review decisions are recorded with reviewer ID, UTC timestamp and notes. The passphrase is verified "
+    "against a SHA-256 digest and is never stored in the review record. This is a demo credential gate, "
+    "not enterprise SSO or multi-factor authentication. A completed decision cannot be overwritten. "
+    "Rejection never applies the proposed quality factor."
 )
