@@ -152,10 +152,10 @@ def test_valid_structured_vision_assessment_and_q_eff_mapping(
     fixed_time = datetime(2026, 11, 28, 6, 0, tzinfo=timezone.utc)
 
     client = GeminiVisionClient(
-        VisionConfig(api_key="AIza-test-secret-key", model_name="gemini-2.5-flash"),
+        VisionConfig(api_key="AIza-test-secret-key", model_name="gemini-3.8-flash"),
         backend_caller=lambda model, jpg, prompt, timeout: (
             json.dumps(_valid_raw_payload()),
-            "gemini-2.5-flash-001",
+            "gemini-3.8-flash-001",
         ),
         clock_fn=lambda: fixed_time,
     )
@@ -171,8 +171,8 @@ def test_valid_structured_vision_assessment_and_q_eff_mapping(
     assert assessed.validated_ripeness_stage == "ripe"
     assert assessed.human_review_required is False
     assert assessed.human_review_recommendation == "HUMAN_VERIFICATION_RECOMMENDED"
-    assert assessed.model_name == "gemini-2.5-flash"
-    assert assessed.model_version == "gemini-2.5-flash-001"
+    assert assessed.model_name == "gemini-3.8-flash"
+    assert assessed.model_version == "gemini-3.8-flash-001"
     assert len(assessed.disclaimers) == 3
 
     proposal = propose_uncalibrated_q_eff(assessed)
@@ -384,7 +384,7 @@ def test_manual_override_sqlite_persistence_and_milestone2_bridge(
         VisionConfig(api_key="test-key"),
         backend_caller=lambda m, b, p, t: (
             json.dumps(_valid_raw_payload(overall_confidence=0.55)),
-            "gemini-2.5-flash-001",
+            "gemini-3.8-flash-001",
         ),
         clock_fn=lambda: fixed_time,
     )
@@ -424,8 +424,8 @@ def test_manual_override_sqlite_persistence_and_milestone2_bridge(
     audit = get_batch_vision_audit(seeded_conn, "batch_vision_42")
     assert audit["ai_assessment_id"] == "assess_42"
     assert audit["ai_identified_crop"] == "Tomato"
-    assert audit["ai_model_name"] == "gemini-2.5-flash"
-    assert audit["ai_model_version"] == "gemini-2.5-flash-001"
+    assert audit["ai_model_name"] == "gemini-3.8-flash"
+    assert audit["ai_model_version"] == "gemini-3.8-flash-001"
     assert audit["human_review_status"] == "manually_overridden"
     assert audit["human_reviewer_id"] == "fpo_inspector_02"
     assert audit["human_override_used"] == 1
@@ -521,7 +521,7 @@ def test_accept_unmodified_bypass_prevented_and_exact_match_allowed(
     # Clean, matched, high-confidence assessment (proposed_q_eff = 0.90, defect = low).
     assessed_ok = GeminiVisionClient(
         VisionConfig(api_key="test-key"),
-        backend_caller=lambda m, b, p, t: (json.dumps(_valid_raw_payload()), "gemini-2.5-flash-001"),
+        backend_caller=lambda m, b, p, t: (json.dumps(_valid_raw_payload()), "gemini-3.8-flash-001"),
         clock_fn=lambda: fixed_time,
     ).assess_produce_image(
         image_intake=intake, selected_profile=tomato.profile, batch_id="b_acc", assessment_id="a_acc"
