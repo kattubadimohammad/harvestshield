@@ -136,6 +136,10 @@ CREATE TABLE IF NOT EXISTS mandi_prices (
     max_price_inr_per_kg REAL NOT NULL CHECK (max_price_inr_per_kg >= min_price_inr_per_kg),
     source_type TEXT NOT NULL CHECK (source_type IN ('observed_agmarknet_api', 'observed_agmarknet_csv', 'user_buyer_quote')),
     fetched_at TEXT NOT NULL,
+    min_price_inr_per_quintal REAL NULL,
+    modal_price_inr_per_quintal REAL NULL,
+    max_price_inr_per_quintal REAL NULL,
+    price_unit_raw TEXT NULL,
     UNIQUE (market_id, crop_id, variety, grade, arrival_date, source_type)
 );
 
@@ -386,11 +390,18 @@ def _get_existing_columns(conn: sqlite3.Connection, table_name: str) -> set[str]
 
 
 def migrate_database(conn: sqlite3.Connection) -> list[str]:
-    """Idempotently add missing Milestone 2/4 columns without altering or dropping existing rows."""
+    """Idempotently add missing M2/M4/M5 columns without altering or dropping existing rows."""
     applied: list[str] = []
+    _MANDI_PRICES_MIGRATIONS: tuple[tuple[str, str], ...] = (
+        ("min_price_inr_per_quintal", "REAL NULL"),
+        ("modal_price_inr_per_quintal", "REAL NULL"),
+        ("max_price_inr_per_quintal", "REAL NULL"),
+        ("price_unit_raw", "TEXT NULL"),
+    )
     migrations: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("harvest_batches", _HARVEST_BATCHES_MIGRATIONS),
         ("dispatch_recommendations", _DISPATCH_RECOMMENDATIONS_MIGRATIONS),
+        ("mandi_prices", _MANDI_PRICES_MIGRATIONS),
     )
     with conn:
         for table_name, column_specs in migrations:
