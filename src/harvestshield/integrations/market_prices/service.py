@@ -37,6 +37,7 @@ from harvestshield.integrations.market_prices.models import (
 )
 from harvestshield.integrations.market_prices.normalizer import normalise_record
 from harvestshield.integrations.market_prices.repository import MandiPriceRepository
+from harvestshield.engine.models import MarketQuoteInput
 
 
 class MandiPriceService:
@@ -117,6 +118,51 @@ class MandiPriceService:
             )
 
         return price
+
+    def get_market_quote_input_for_optimizer(
+        self,
+        *,
+        market_id: str,
+        crop_id: str,
+        now_utc: datetime | None = None,
+    ) -> MarketQuoteInput:
+        """Build the optimizer's validated INR/kg quote from a fresh/usable stored record.
+
+        Market coordinates and fee percentages are read from the verified
+        market registry. Missing prices, stale prices, and unverified markets
+        fail closed; no market data is fabricated.
+        """
+        price = self.get_market_price_for_optimizer(
+            market_id=market_id, crop_id=crop_id, now_utc=now_utc
+        )
+        market = self._conn.execute(
+            """
+            SELECT market_id, market_name, latitude, longitude,
+                   default_commission_pct, default_cess_pct, is_verified
+            FROM market_locations
+            WHERE market_id = ?
+            """,
+            (market_id,),
+        ).fetchone()
+        if market is None or not market["is_verified"]:
+            raise MarketPriceUnavailableError(
+                f"Market {market_id!r} is missing or not verified; "
+                "cannot create an optimizer quote."
+            )
+        return MarketQuoteInput(
+            market_id=market["market_id"],
+            market_name=market["market_name"],
+            latitude=market["latitude"],
+            longitude=market["longitude"],
+            modal_price_inr_per_kg=price.modal_price_inr_per_kg,
+            min_price_inr_per_kg=price.min_price_inr_per_kg,
+            max_price_inr_per_kg=price.max_price_inr_per_kg,
+            base_price_source="observed_agmarknet",
+            price_observed_at=price.arrival_date_iso,
+            commission_pct=market["default_commission_pct"],
+            cess_pct=market["default_cess_pct"],
+            market_price_audit=price.to_audit_dict(),
+        )
 
     # ------------------------------------------------------------------
     # Fetch-and-store helpers
