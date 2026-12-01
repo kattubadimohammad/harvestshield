@@ -110,9 +110,9 @@ Complete this section with actual command output/results. Do not enter assumed o
 | Check | Result | Evidence / notes |
 |---|---|---|
 | Focused M5 tests | Covered by passing full suite | GitHub Actions: `python -m pytest -q` |
-| Complete M1–M5 test suite | **110 passed** | GitHub Actions run `46633944211`; 110 passed in 1.54s |
+| Complete M1–M5 test suite | **112 passed** | Local: 112 passed in 4.32s after syncing `main` at `5967934`; GitHub Actions run `46639739638`: 112 passed in 1.59s |
 | Migration tests on prior schema | Passing | `test_m5_migration_preserves_legacy_rows_and_is_idempotent` |
-| Optimizer integration and snapshot tests | Passing | Adapter tests, variety ambiguity regression test, and golden snapshot provenance assertion included in the 110-test suite |
+| Optimizer integration and snapshot tests | Passing | Adapter tests, variety ambiguity regression test, and golden snapshot provenance assertion included in the 112-test suite |
 | data.gov.in live smoke test | **Not run** | No API key was supplied for this verification; live endpoint remains unverified |
 | Secret/configuration review | Review pending | Keep live credentials in environment configuration; final repository review remains required |
 
@@ -120,9 +120,9 @@ Complete this section with actual command output/results. Do not enter assumed o
 
 - [x] All four source correction areas implemented and committed.
 - [x] Required regression tests pass in GitHub Actions.
-- [x] Complete M1–M5 test suite passes (109 tests).
+- [x] Complete M1–M5 test suite passes (112 tests locally and in GitHub Actions).
 - [x] Live API smoke test is accurately marked not run because credentials were not supplied.
 - [ ] Final code review completed.
 - [ ] User explicitly accepts M5.
 
-**Until every applicable item is reviewed and M5 is explicitly accepted, keep the repository status as “M5 implementation pending corrections and final review.” M6 implementation remains blocked.**
+**Until every applicable item is reviewed and M5 is explicitly accepted, keep the repository status as “M5 source corrections committed; live API smoke test and final review pending.” M6 implementation remains blocked.**
