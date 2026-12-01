@@ -884,6 +884,7 @@ class TestService:
         """fetch_and_store_prices normalises and persists fetched records."""
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
+        conn.execute("UPDATE market_locations SET is_verified=1 WHERE market_id='mkt_pune'")
 
         session = MagicMock()
         session.get.return_value = _mock_response(200, {
