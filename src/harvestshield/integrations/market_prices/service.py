@@ -229,6 +229,12 @@ class MandiPriceService:
                 "Pass a client= argument to fetch live prices."
             )
 
+        if market_id is None:
+            raise MarketPriceUnavailableError(
+                "A verified market_id is required to store AGMARKNET prices; "
+                "refusing to return unpersisted records as stored results."
+            )
+
         commodity_names = CROP_TO_AGMARKNET_COMMODITIES.get(crop_id, [])
         if not commodity_names:
             return []
