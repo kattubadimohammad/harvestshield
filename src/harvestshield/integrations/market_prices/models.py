@@ -29,6 +29,7 @@ PriceValidationStatus = Literal[
     "price_range_violated",
     "negative_price",
     "zero_modal_price",
+    "non_finite_price",
 ]
 CommodityMappingStatus = Literal["matched", "unmatched", "ambiguous"]
 
