@@ -1,7 +1,7 @@
 # HarvestShield M6 — Implementation Plan
 
 **Document status:** Planning baseline  
-**Implementation status:** Not started  
+**Implementation status:** In progress — Task 1 app shell committed; Tasks 2–9 pending  
 **Prerequisite:** M5 must be corrected, reviewed, and formally accepted. M6 implementation also requires the user's explicit approval.  
 **Related documents:** `M6_DASHBOARD_DESIGN.md`, `M6_TECHNICAL_ARCHITECTURE.md`
 
@@ -268,8 +268,8 @@ Do not claim a task is complete based only on code generation. Require test evid
 
 | Task | Description | Status |
 |---|---|---|
-| 0 | M5 readiness review | Blocked — M5 corrections pending |
-| 1 | Backend contract inspection and app shell | Not started |
+| 0 | M5 readiness review | Accepted by user after three live AGMARKNET 2.0 market checks; coverage limited to Tomato in Kolar, Bengaluru, and Hubballi |
+| 1 | Backend contract inspection and app shell | Implemented in initial form; CI validation pending |
 | 2 | Configuration, DB lifecycle, UI state | Not started |
 | 3 | Overview page | Not started |
 | 4 | Batch registration | Not started |
