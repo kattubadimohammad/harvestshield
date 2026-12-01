@@ -1,6 +1,6 @@
 # M5 — AGMARKNET Market Price Correction Checklist
 
-**Status:** Pending implementation corrections and review  
+**Status:** Source corrections committed; automated test suite passing; live API smoke test and final acceptance pending  
 **Milestone:** M5 — Market Price Integration  
 **Scope:** Review and correct the existing M5 implementation only. This document does not authorize M6 implementation or mark M5 as accepted.
 
@@ -109,20 +109,20 @@ Complete this section with actual command output/results. Do not enter assumed o
 
 | Check | Result | Evidence / notes |
 |---|---|---|
-| Focused M5 tests | Pending | Record command and pass/fail count |
-| Complete M1–M5 test suite | Pending | Record command and pass/fail count |
-| Migration tests on prior schema | Pending | Record test name/output |
-| Optimizer integration and snapshot tests | Pending | Record test name/output |
-| data.gov.in live smoke test | Pending — requires valid `DATA_GOV_IN_API_KEY` | If key is unavailable, state not run; do not claim live verification |
-| Secret/configuration review | Pending | Confirm no credentials committed or logged |
+| Focused M5 tests | Covered by passing full suite | GitHub Actions: `python -m pytest -q` |
+| Complete M1–M5 test suite | **109 passed** | GitHub Actions run `46623129166`; 109 passed in 1.29s |
+| Migration tests on prior schema | Passing | `test_m5_migration_preserves_legacy_rows_and_is_idempotent` |
+| Optimizer integration and snapshot tests | Passing | Adapter tests and golden snapshot provenance assertion included in the 109-test suite |
+| data.gov.in live smoke test | **Not run** | No API key was supplied for this verification; live endpoint remains unverified |
+| Secret/configuration review | Review pending | Keep live credentials in environment configuration; final repository review remains required |
 
 ## M5 acceptance decision
 
-- [ ] All four correction areas implemented.
-- [ ] Required regression tests pass.
-- [ ] Complete M1–M5 test suite passes.
-- [ ] Live API smoke test result is recorded accurately, or explicitly marked not run because credentials are unavailable.
-- [ ] Code and test evidence reviewed.
+- [x] All four source correction areas implemented and committed.
+- [x] Required regression tests pass in GitHub Actions.
+- [x] Complete M1–M5 test suite passes (109 tests).
+- [x] Live API smoke test is accurately marked not run because credentials were not supplied.
+- [ ] Final code review completed.
 - [ ] User explicitly accepts M5.
 
 **Until every applicable item is reviewed and M5 is explicitly accepted, keep the repository status as “M5 implementation pending corrections and final review.” M6 implementation remains blocked.**
