@@ -247,6 +247,37 @@ class TestClientSuccessAndPagination:
         assert len(records) == 1
         assert records[0].modal_price == 800.0
 
+    def test_success_http_with_api_error_payload_is_rejected(self) -> None:
+        session = MagicMock()
+        session.get.return_value = _mock_response(200, {
+            "error": "Invalid API key"
+        })
+        client = _make_client(session=session)
+        with pytest.raises(MarketPriceValidationError, match="API error payload"):
+            client.fetch_prices()
+
+    @pytest.mark.parametrize("field", ["min_price", "max_price", "modal_price"])
+    def test_malformed_supplied_price_is_rejected_not_treated_as_missing(
+        self, field: str
+    ) -> None:
+        record = _make_api_record()
+        record[field] = "not-a-number"
+        session = MagicMock()
+        session.get.return_value = _mock_response(200, {"records": [record]})
+        client = _make_client(session=session)
+        with pytest.raises(MarketPriceValidationError, match="invalid numeric value"):
+            client.fetch_prices()
+
+    def test_blank_optional_price_bound_remains_missing(self) -> None:
+        record = _make_api_record()
+        record["min_price"] = ""
+        session = MagicMock()
+        session.get.return_value = _mock_response(200, {"records": [record]})
+        client = _make_client(session=session)
+        records = client.fetch_prices()
+        assert len(records) == 1
+        assert records[0].min_price is None
+
 
 # ===========================================================================
 # TEST CLASS 2: Client — error handling
