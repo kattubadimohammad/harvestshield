@@ -106,6 +106,12 @@ class MandiPriceService:
                 "Cannot evaluate route — never fabricating or interpolating missing prices."
             )
 
+        if price.freshness_status == "invalid":
+            raise MarketPriceUnavailableError(
+                f"Market price for market_id={market_id!r}, crop_id={crop_id!r} "
+                "has an invalid or future source arrival_date and cannot be used."
+            )
+
         if price.freshness_status == "stale":
             raise MarketPriceStaleError(
                 f"Most recent price for market_id={market_id!r}, "
@@ -138,7 +144,8 @@ class MandiPriceService:
         market = self._conn.execute(
             """
             SELECT market_id, market_name, latitude, longitude,
-                   default_commission_pct, default_cess_pct, is_verified
+                   default_commission_pct, default_cess_pct, is_verified,
+                   state, district, agmarknet_market_name
             FROM market_locations
             WHERE market_id = ?
             """,
@@ -149,6 +156,12 @@ class MandiPriceService:
                 f"Market {market_id!r} is missing or not verified; "
                 "cannot create an optimizer quote."
             )
+        price_audit = price.to_audit_dict()
+        price_audit.update({
+            "state": market["state"],
+            "district": market["district"],
+            "agmarknet_market_name": market["agmarknet_market_name"],
+        })
         return MarketQuoteInput(
             market_id=market["market_id"],
             market_name=market["market_name"],
@@ -161,7 +174,7 @@ class MandiPriceService:
             price_observed_at=price.arrival_date_iso,
             commission_pct=market["default_commission_pct"],
             cess_pct=market["default_cess_pct"],
-            market_price_audit=price.to_audit_dict(),
+            market_price_audit=price_audit,
         )
 
     # ------------------------------------------------------------------
