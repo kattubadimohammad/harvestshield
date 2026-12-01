@@ -214,8 +214,36 @@ def main() -> int:
         print("[agmarknet-v2] PRICE TEST INCONCLUSIVE: endpoint responded, but no price rows were returned.")
         return 10
 
-    print("[agmarknet-v2] SUCCESS: public filter catalogue and live price records retrieved.")
-    print("[agmarknet-v2] Confirm price field meanings and units before production use.")
+    # NR/null values are not prices. Require a numeric daily value and unit.
+    import re
+
+    usable_rows = []
+    for row in records:
+        if not isinstance(row, dict):
+            continue
+        unit = str(row.get("unitOfPrice", "")).strip()
+        daily_values = [
+            value for key, value in row.items()
+            if key not in {"variety", "unitOfPrice"}
+            and value is not None
+            and re.fullmatch(r"-?\d+(?:\.\d+)?", str(value).strip())
+        ]
+        if daily_values and unit and unit.casefold() not in {"nr", "na", "n/a", "none", "null", "-"}:
+            usable_rows.append((row, daily_values))
+
+    if not usable_rows:
+        print("[agmarknet-v2] NO USABLE PRICE: response rows contain no numeric daily prices with a populated unit.")
+        print("[agmarknet-v2] Treat this market/commodity combination as unavailable for this date range.")
+        print("[agmarknet-v2] Do not convert NR values or use them in dispatch recommendations.")
+        return 10
+
+    row, daily_values = usable_rows[0]
+    print(f"[agmarknet-v2] Usable price rows: {len(usable_rows)}")
+    print(f"[agmarknet-v2] Verified row variety: {row.get('variety')}")
+    print(f"[agmarknet-v2] Reported unitOfPrice: {row.get('unitOfPrice')}")
+    print(f"[agmarknet-v2] Numeric daily values found: {len(daily_values)}")
+    print("[agmarknet-v2] SUCCESS: at least one numeric daily price and unit were returned.")
+    print("[agmarknet-v2] Confirm the unit's official meaning before production conversion.")
     return 0
 
 
