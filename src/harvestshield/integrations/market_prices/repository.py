@@ -176,30 +176,38 @@ class MandiPriceRepository:
         if now_utc is None:
             now_utc = _now_utc()
 
-        params: list[object] = [market_id, crop_id, grade, _SOURCE_TYPE]
-        variety_clause = ""
-        if variety is not None:
-            variety_clause = " AND variety = ?"
-            params.append(variety)
-        rows = self._conn.execute(
-            f"""
-            SELECT
-                market_id, crop_id, variety, grade, arrival_date,
-                min_price_inr_per_kg, modal_price_inr_per_kg,
-                max_price_inr_per_kg, fetched_at,
-                min_price_inr_per_quintal, modal_price_inr_per_quintal,
-                max_price_inr_per_quintal, price_unit_raw,
-                source_name, source_identifier, source_endpoint
-            FROM mandi_prices
-            WHERE market_id = ?
-              AND crop_id = ?
-              AND grade = ?
-              AND source_type = ?{variety_clause}
-            ORDER BY arrival_date DESC, fetched_at DESC
-            LIMIT 2
-            """
-            , params
-        ).fetchall()
+        def _query_for_grade(requested_grade: str):
+            params: list[object] = [market_id, crop_id, requested_grade, _SOURCE_TYPE]
+            variety_clause = ""
+            if variety is not None:
+                variety_clause = " AND variety = ?"
+                params.append(variety)
+            return self._conn.execute(
+                f"""
+                SELECT
+                    market_id, crop_id, variety, grade, arrival_date,
+                    min_price_inr_per_kg, modal_price_inr_per_kg,
+                    max_price_inr_per_kg, fetched_at,
+                    min_price_inr_per_quintal, modal_price_inr_per_quintal,
+                    max_price_inr_per_quintal, price_unit_raw,
+                    source_name, source_identifier, source_endpoint
+                FROM mandi_prices
+                WHERE market_id = ?
+                  AND crop_id = ?
+                  AND grade = ?
+                  AND source_type = ?{variety_clause}
+                ORDER BY arrival_date DESC, fetched_at DESC
+                LIMIT 2
+                """,
+                params,
+            ).fetchall()
+
+        rows = _query_for_grade(grade)
+        # AGMARKNET 2.0 does not publish grade. Preserve that fact in storage
+        # and allow the optimizer's default FAQ request to use an explicitly
+        # ungraded observation only when no FAQ-grade record exists.
+        if not rows and grade == "FAQ":
+            rows = _query_for_grade("Not reported")
 
         if not rows:
             return None
