@@ -162,8 +162,9 @@ class MandiPriceRepository:
     ) -> NormalizedMandiPrice | None:
         """Return the most recent valid observed price for a market/crop pair.
 
-        Returns None when no record exists.  Freshness status is classified
-        relative to ``now_utc`` (defaults to current UTC time).
+        Returns None when no record exists. If ``variety`` is omitted and multiple
+        varieties share the latest source arrival date, raises rather than
+        selecting one arbitrarily. Freshness is classified from source arrival_date.
 
         Only ``observed_agmarknet_api`` records are returned (not
         user buyer quotes, which have different freshness semantics).
