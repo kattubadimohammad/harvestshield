@@ -150,6 +150,7 @@ class MarketQuoteInput(BaseModel):
     price_observed_at: str
     commission_pct: float = Field(ge=0.0, le=100.0)
     cess_pct: float = Field(ge=0.0, le=100.0)
+    market_price_audit: dict[str, object] | None = None
 
     @model_validator(mode="after")
     def validate_price_bounds(self) -> MarketQuoteInput:
