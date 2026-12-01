@@ -70,7 +70,7 @@ uploaded = st.file_uploader(
 )
 
 if uploaded is not None:
-    st.image(uploaded, caption="Selected image preview", use_container_width=True)
+    st.image(uploaded, caption="Selected image preview", width="stretch")
 
 if st.button("Assess visible quality", type="primary", disabled=uploaded is None):
     if not api_key:
