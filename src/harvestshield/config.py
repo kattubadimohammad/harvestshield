@@ -1,0 +1,109 @@
+"""Runtime configuration and secret-safe settings loader for HarvestShield."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "harvestshield.db"
+
+
+def _parse_float_env(name: str, default: float, *, min_value: float | None = None) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    value = float(raw)
+    if min_value is not None and value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value}")
+    return value
+
+
+def _parse_int_env(name: str, default: int, *, min_value: int | None = None) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    value = int(raw)
+    if min_value is not None and value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value}")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class AppConfig:
+    """Immutable application settings loaded from environment variables."""
+
+    env: str = "development"
+    db_path: Path = DEFAULT_DB_PATH
+    cold_hub_capacity_ttl_hours: int = 24
+    weather_fresh_ttl_hours: int = 3
+    weather_stale_ttl_hours: int = 12
+    price_fresh_ttl_days: int = 2
+    price_stale_ttl_days: int = 7
+    default_road_tortuosity_factor: float = 1.30
+    default_avg_speed_kmh: float = 35.0
+    default_transit_buffer_hours: float = 0.5
+    ai_low_confidence_threshold: float = 0.65
+    uncalibrated_tier2_multiplier: float = 0.90
+    uncalibrated_tier3_multiplier: float = 0.70
+    gemini_api_key: str | None = field(default=None, repr=False)
+    data_gov_in_api_key: str | None = field(default=None, repr=False)
+
+    @classmethod
+    def from_env(cls, *, db_path_override: Path | str | None = None) -> AppConfig:
+        """Load configuration from environment variables without mutating global state."""
+        raw_db = db_path_override or os.environ.get("HARVESTSHIELD_DB_PATH")
+        resolved_db = Path(raw_db) if raw_db else DEFAULT_DB_PATH
+        if not resolved_db.is_absolute() and str(resolved_db) != ":memory:":
+            resolved_db = PROJECT_ROOT / resolved_db
+
+        gemini_key = os.environ.get("GEMINI_API_KEY", "").strip() or None
+        data_gov_key = os.environ.get("DATA_GOV_IN_API_KEY", "").strip() or None
+
+        return cls(
+            env=os.environ.get("HARVESTSHIELD_ENV", "development").strip() or "development",
+            db_path=resolved_db,
+            cold_hub_capacity_ttl_hours=_parse_int_env(
+                "HARVESTSHIELD_COLD_HUB_CAPACITY_TTL_HOURS", 24, min_value=1
+            ),
+            weather_fresh_ttl_hours=_parse_int_env(
+                "HARVESTSHIELD_WEATHER_FRESH_TTL_HOURS", 3, min_value=1
+            ),
+            weather_stale_ttl_hours=_parse_int_env(
+                "HARVESTSHIELD_WEATHER_STALE_TTL_HOURS", 12, min_value=1
+            ),
+            price_fresh_ttl_days=_parse_int_env(
+                "HARVESTSHIELD_PRICE_FRESH_TTL_DAYS", 2, min_value=1
+            ),
+            price_stale_ttl_days=_parse_int_env(
+                "HARVESTSHIELD_PRICE_STALE_TTL_DAYS", 7, min_value=1
+            ),
+            default_road_tortuosity_factor=_parse_float_env(
+                "HARVESTSHIELD_ROAD_TORTUOSITY_FACTOR", 1.30, min_value=1.0
+            ),
+            default_avg_speed_kmh=_parse_float_env(
+                "HARVESTSHIELD_AVG_SPEED_KMH", 35.0, min_value=1.0
+            ),
+            default_transit_buffer_hours=_parse_float_env(
+                "HARVESTSHIELD_TRANSIT_BUFFER_HOURS", 0.5, min_value=0.0
+            ),
+            ai_low_confidence_threshold=_parse_float_env(
+                "HARVESTSHIELD_AI_LOW_CONFIDENCE_THRESHOLD", 0.65, min_value=0.0
+            ),
+            gemini_api_key=gemini_key,
+            data_gov_in_api_key=data_gov_key,
+        )
+
+    def to_safe_summary(self) -> dict[str, object]:
+        """Return non-secret diagnostic configuration metadata for UI display."""
+        return {
+            "env": self.env,
+            "db_path": str(self.db_path),
+            "cold_hub_capacity_ttl_hours": self.cold_hub_capacity_ttl_hours,
+            "default_road_tortuosity_factor": self.default_road_tortuosity_factor,
+            "default_avg_speed_kmh": self.default_avg_speed_kmh,
+            "ai_low_confidence_threshold": self.ai_low_confidence_threshold,
+            "gemini_api_key_configured": self.gemini_api_key is not None,
+            "data_gov_in_api_key_configured": self.data_gov_in_api_key is not None,
+        }
