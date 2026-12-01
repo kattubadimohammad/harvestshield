@@ -131,9 +131,13 @@ CREATE TABLE IF NOT EXISTS mandi_prices (
     variety TEXT NOT NULL DEFAULT 'Other',
     grade TEXT NOT NULL DEFAULT 'FAQ',
     arrival_date TEXT NOT NULL,
-    min_price_inr_per_kg REAL NOT NULL CHECK (min_price_inr_per_kg >= 0.0),
+    min_price_inr_per_kg REAL NULL CHECK (min_price_inr_per_kg IS NULL OR min_price_inr_per_kg >= 0.0),
     modal_price_inr_per_kg REAL NOT NULL CHECK (modal_price_inr_per_kg > 0.0),
-    max_price_inr_per_kg REAL NOT NULL CHECK (max_price_inr_per_kg >= min_price_inr_per_kg),
+    max_price_inr_per_kg REAL NULL CHECK (
+        max_price_inr_per_kg IS NULL
+        OR min_price_inr_per_kg IS NULL
+        OR max_price_inr_per_kg >= min_price_inr_per_kg
+    ),
     source_type TEXT NOT NULL CHECK (source_type IN ('observed_agmarknet_api', 'observed_agmarknet_csv', 'user_buyer_quote')),
     fetched_at TEXT NOT NULL,
     min_price_inr_per_quintal REAL NULL,
@@ -389,8 +393,69 @@ def _get_existing_columns(conn: sqlite3.Connection, table_name: str) -> set[str]
     return {str(r["name"]) for r in rows}
 
 
+def _make_mandi_price_bounds_nullable(conn: sqlite3.Connection) -> bool:
+    """Rebuild legacy mandi_prices tables whose optional min/max bounds are NOT NULL."""
+    columns = {
+        str(row["name"]): row for row in conn.execute("PRAGMA table_info(mandi_prices)")
+    }
+    if not columns or not any(
+        name in columns and int(columns[name]["notnull"]) == 1
+        for name in ("min_price_inr_per_kg", "max_price_inr_per_kg")
+    ):
+        return False
+
+    # mandi_prices has no inbound foreign-key references. Copy every field,
+    # including price IDs and M5 provenance, before replacing the legacy table.
+    with conn:
+        conn.execute("""
+            CREATE TABLE mandi_prices_nullable (
+                price_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                market_id TEXT NOT NULL REFERENCES market_locations(market_id) ON DELETE RESTRICT,
+                crop_id TEXT NOT NULL REFERENCES crop_profiles(crop_id) ON DELETE RESTRICT,
+                variety TEXT NOT NULL DEFAULT 'Other',
+                grade TEXT NOT NULL DEFAULT 'FAQ',
+                arrival_date TEXT NOT NULL,
+                min_price_inr_per_kg REAL NULL CHECK (min_price_inr_per_kg IS NULL OR min_price_inr_per_kg >= 0.0),
+                modal_price_inr_per_kg REAL NOT NULL CHECK (modal_price_inr_per_kg > 0.0),
+                max_price_inr_per_kg REAL NULL CHECK (
+                    max_price_inr_per_kg IS NULL
+                    OR min_price_inr_per_kg IS NULL
+                    OR max_price_inr_per_kg >= min_price_inr_per_kg
+                ),
+                source_type TEXT NOT NULL CHECK (source_type IN ('observed_agmarknet_api', 'observed_agmarknet_csv', 'user_buyer_quote')),
+                fetched_at TEXT NOT NULL,
+                min_price_inr_per_quintal REAL NULL,
+                modal_price_inr_per_quintal REAL NULL,
+                max_price_inr_per_quintal REAL NULL,
+                price_unit_raw TEXT NULL,
+                UNIQUE (market_id, crop_id, variety, grade, arrival_date, source_type)
+            );
+        """)
+        conn.execute("""
+            INSERT INTO mandi_prices_nullable (
+                price_id, market_id, crop_id, variety, grade, arrival_date,
+                min_price_inr_per_kg, modal_price_inr_per_kg, max_price_inr_per_kg,
+                source_type, fetched_at, min_price_inr_per_quintal,
+                modal_price_inr_per_quintal, max_price_inr_per_quintal, price_unit_raw
+            )
+            SELECT
+                price_id, market_id, crop_id, variety, grade, arrival_date,
+                min_price_inr_per_kg, modal_price_inr_per_kg, max_price_inr_per_kg,
+                source_type, fetched_at, min_price_inr_per_quintal,
+                modal_price_inr_per_quintal, max_price_inr_per_quintal, price_unit_raw
+            FROM mandi_prices;
+        """)
+        conn.execute("DROP TABLE mandi_prices;")
+        conn.execute("ALTER TABLE mandi_prices_nullable RENAME TO mandi_prices;")
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_mandi_prices_crop_date
+            ON mandi_prices (crop_id, arrival_date);
+        """)
+    return True
+
+
 def migrate_database(conn: sqlite3.Connection) -> list[str]:
-    """Idempotently add missing M2/M4/M5 columns without altering or dropping existing rows."""
+    """Idempotently apply schema migrations while preserving existing records."""
     applied: list[str] = []
     _MANDI_PRICES_MIGRATIONS: tuple[tuple[str, str], ...] = (
         ("min_price_inr_per_quintal", "REAL NULL"),
@@ -410,6 +475,8 @@ def migrate_database(conn: sqlite3.Connection) -> list[str]:
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def};")
                     applied.append(f"{table_name}.{col_name}")
+    if _make_mandi_price_bounds_nullable(conn):
+        applied.append("mandi_prices.optional_price_bounds_nullable")
     return applied
 
 
