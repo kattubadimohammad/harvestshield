@@ -110,9 +110,9 @@ Complete this section with actual command output/results. Do not enter assumed o
 | Check | Result | Evidence / notes |
 |---|---|---|
 | Focused M5 tests | Covered by passing full suite | GitHub Actions: `python -m pytest -q` |
-| Complete M1–M5 test suite | **112 passed** | Local: 112 passed in 4.32s after syncing `main` at `5967934`; GitHub Actions run `46639739638`: 112 passed in 1.59s |
+| Complete M1–M5 test suite | **118 passed** | GitHub Actions run `46647710848`, commit `834f3a57dd58554a3d142b37bfb5fc0273f72c5b`: 118 passed in 1.15s. Earlier local run: 112 passed at older commit `5967934`; not current verification |
 | Migration tests on prior schema | Passing | `test_m5_migration_preserves_legacy_rows_and_is_idempotent` |
-| Optimizer integration and snapshot tests | Passing | Adapter tests, variety ambiguity regression test, and golden snapshot provenance assertion included in the 112-test suite |
+| Optimizer integration and snapshot tests | Passing | Adapter tests, variety ambiguity regression test, and golden snapshot provenance assertion included in the 118-test suite |
 | data.gov.in live smoke test | **Not run** | No API key was supplied for this verification; live endpoint remains unverified |
 | Secret/configuration review | Review pending | Keep live credentials in environment configuration; final repository review remains required |
 
@@ -120,7 +120,7 @@ Complete this section with actual command output/results. Do not enter assumed o
 
 - [x] All four source correction areas implemented and committed.
 - [x] Required regression tests pass in GitHub Actions.
-- [x] Complete M1–M5 test suite passes (112 tests locally and in GitHub Actions).
+- [x] Complete automated test suite passes in GitHub Actions (118 tests). Local verification has not been repeated against the latest commit.
 - [x] Live API smoke test is accurately marked not run because credentials were not supplied.
 - [ ] Final code review completed.
 - [ ] User explicitly accepts M5.
