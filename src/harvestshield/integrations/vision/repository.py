@@ -202,7 +202,7 @@ def apply_human_vision_review(
     with conn:
         if review.decision == "reject_mismatch_or_invalid":
             # Preserve rejection status and reviewer audit trail WITHOUT overwriting Q_eff/defect.
-            conn.execute(
+            cursor = conn.execute(
                 """
                 UPDATE harvest_batches
                 SET human_review_status = ?,
@@ -222,7 +222,7 @@ def apply_human_vision_review(
                 ),
             )
         else:
-            conn.execute(
+            cursor = conn.execute(
                 """
                 UPDATE harvest_batches
                 SET human_review_status = ?,
@@ -245,7 +245,8 @@ def apply_human_vision_review(
                     batch_id,
                 ),
             )
-
+        if cursor.rowcount != 1:
+            raise ValueError("Review was not saved because the batch is no longer pending review.")
 
 def get_batch_vision_audit(conn: sqlite3.Connection, batch_id: str) -> dict[str, object]:
     """Retrieve stored vision assessment, review audit fields, and dispatch eligibility."""
