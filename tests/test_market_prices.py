@@ -902,6 +902,75 @@ class TestService:
         assert len(stored) >= 1
         assert stored[0].modal_price_inr_per_kg == pytest.approx(10.0)
 
+    def test_fetch_and_store_derives_filters_from_verified_market(self) -> None:
+        conn = _fresh_conn()
+        _seed_market_and_crop(conn)
+        conn.execute("UPDATE market_locations SET is_verified=1 WHERE market_id='mkt_pune'")
+        session = MagicMock()
+        session.get.return_value = _mock_response(200, {"records": [_make_api_record()]})
+        client = _make_client(session=session)
+        svc = MandiPriceService(conn, client=client)
+
+        stored = svc.fetch_and_store_prices(
+            crop_id="tomato_firm_ripe", market_id="mkt_pune",
+            fetch_timestamp_utc=self._NOW,
+        )
+
+        assert len(stored) == 1
+        assert stored[0].market_id == "mkt_pune"
+        assert session.get.call_args.kwargs["params"]["filters[state]"] == "Maharashtra"
+        assert session.get.call_args.kwargs["params"]["filters[district]"] == "Pune"
+        assert session.get.call_args.kwargs["params"]["filters[market]"] == "Pune"
+
+    def test_fetch_and_store_skips_records_outside_verified_market(self) -> None:
+        conn = _fresh_conn()
+        _seed_market_and_crop(conn)
+        conn.execute("UPDATE market_locations SET is_verified=1 WHERE market_id='mkt_pune'")
+        session = MagicMock()
+        session.get.return_value = _mock_response(200, {
+            "records": [
+                _make_api_record(),
+                _make_api_record(market="Mumbai", district="Mumbai", state="Maharashtra"),
+            ]
+        })
+        svc = MandiPriceService(conn, client=_make_client(session=session))
+
+        stored = svc.fetch_and_store_prices(
+            crop_id="tomato_firm_ripe", market_id="mkt_pune",
+            fetch_timestamp_utc=self._NOW,
+        )
+
+        assert len(stored) == 1
+        assert stored[0].agmarknet_market_name == "Pune"
+        count = conn.execute("SELECT COUNT(*) FROM mandi_prices").fetchone()[0]
+        assert count == 1
+
+    def test_fetch_and_store_rejects_unverified_market(self) -> None:
+        conn = _fresh_conn()
+        _seed_market_and_crop(conn)
+        session = MagicMock()
+        svc = MandiPriceService(conn, client=_make_client(session=session))
+
+        with pytest.raises(MarketPriceUnavailableError, match="not verified"):
+            svc.fetch_and_store_prices(
+                crop_id="tomato_firm_ripe", market_id="mkt_pune"
+            )
+        session.get.assert_not_called()
+
+    def test_fetch_and_store_rejects_conflicting_market_filter(self) -> None:
+        conn = _fresh_conn()
+        _seed_market_and_crop(conn)
+        conn.execute("UPDATE market_locations SET is_verified=1 WHERE market_id='mkt_pune'")
+        session = MagicMock()
+        svc = MandiPriceService(conn, client=_make_client(session=session))
+
+        with pytest.raises(MarketPriceUnavailableError, match="does not match"):
+            svc.fetch_and_store_prices(
+                crop_id="tomato_firm_ripe", market_id="mkt_pune",
+                agmarknet_market_name="Mumbai",
+            )
+        session.get.assert_not_called()
+
     def test_fetch_and_store_unrecognised_crop_returns_empty(self) -> None:
         """fetch_and_store_prices returns [] for crop_ids with no commodity mapping."""
         conn = _fresh_conn()
