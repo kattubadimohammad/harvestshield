@@ -298,7 +298,18 @@ class DataGovMandiClient:
                 f"Expected dict at top level of API response, got {type(payload).__name__}."
             )
 
-        raw_records = payload.get("records", payload.get("data", []))
+        if "error" in payload or str(payload.get("status", "")).casefold() == "error":
+            # A successful HTTP status does not guarantee a successful API payload.
+            # Do not misreport provider-side errors as an ordinary empty result.
+            raise MarketPriceValidationError(
+                "data.gov.in returned an API error payload."
+            )
+        if "records" not in payload and "data" not in payload:
+            raise MarketPriceValidationError(
+                "data.gov.in response is missing the 'records'/'data' array."
+            )
+
+        raw_records = payload.get("records", payload.get("data"))
         if raw_records is None:
             raw_records = []
         if not isinstance(raw_records, list):
@@ -353,11 +364,18 @@ class DataGovMandiClient:
             for k in (key, *alts):
                 v = record.get(k)
                 if v is not None:
-                    try:
-                        f = float(str(v).strip())
-                        return f
-                    except (ValueError, TypeError):
+                    raw_value = str(v).strip()
+                    if not raw_value:
                         return None
+                    try:
+                        return float(raw_value)
+                    except (ValueError, TypeError) as exc:
+                        # A malformed supplied bound is not the same as an
+                        # omitted bound; reject the response instead of
+                        # silently weakening price-range validation.
+                        raise MarketPriceValidationError(
+                            f"Record [{idx}] has an invalid numeric value for {k!r}."
+                        ) from exc
             return None
 
         state = _get("state", "State")
