@@ -147,7 +147,7 @@ CREATE TABLE IF NOT EXISTS mandi_prices (
     source_name TEXT NULL,
     source_identifier TEXT NULL,
     source_endpoint TEXT NULL,
-    UNIQUE (market_id, crop_id, variety, grade, arrival_date, source_type)
+    UNIQUE (market_id, crop_id, variety, grade, arrival_date, source_type, source_identifier)
 );
 
 CREATE INDEX IF NOT EXISTS idx_mandi_prices_crop_date
@@ -506,7 +506,71 @@ def migrate_database(conn: sqlite3.Connection) -> list[str]:
                 "https://api.data.gov.in/resource/9ef84268-d588-465a-a308-a864a43d0070",
             ),
         )
+    if _make_mandi_price_source_identity_unique(conn):
+        applied.append("mandi_prices.source_identity_unique")
     return applied
+
+
+def _make_mandi_price_source_identity_unique(conn: sqlite3.Connection) -> bool:
+    """Rebuild mandi_prices so observations from distinct sources never collide."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='mandi_prices'"
+    ).fetchone()
+    if row is None:
+        return False
+    sql = str(row["sql"] or "")
+    if "source_identifier)" in sql:
+        return False
+    with conn:
+        conn.execute("""
+            CREATE TABLE mandi_prices_source_identity (
+                price_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                market_id TEXT NOT NULL REFERENCES market_locations(market_id) ON DELETE RESTRICT,
+                crop_id TEXT NOT NULL REFERENCES crop_profiles(crop_id) ON DELETE RESTRICT,
+                variety TEXT NOT NULL DEFAULT 'Other',
+                grade TEXT NOT NULL DEFAULT 'FAQ',
+                arrival_date TEXT NOT NULL,
+                min_price_inr_per_kg REAL NULL CHECK (min_price_inr_per_kg IS NULL OR min_price_inr_per_kg >= 0.0),
+                modal_price_inr_per_kg REAL NOT NULL CHECK (modal_price_inr_per_kg > 0.0),
+                max_price_inr_per_kg REAL NULL CHECK (
+                    max_price_inr_per_kg IS NULL OR min_price_inr_per_kg IS NULL
+                    OR max_price_inr_per_kg >= min_price_inr_per_kg
+                ),
+                source_type TEXT NOT NULL CHECK (source_type IN ('observed_agmarknet_api', 'observed_agmarknet_csv', 'user_buyer_quote')),
+                fetched_at TEXT NOT NULL,
+                min_price_inr_per_quintal REAL NULL,
+                modal_price_inr_per_quintal REAL NULL,
+                max_price_inr_per_quintal REAL NULL,
+                price_unit_raw TEXT NULL,
+                source_name TEXT NULL,
+                source_identifier TEXT NULL,
+                source_endpoint TEXT NULL,
+                UNIQUE (market_id, crop_id, variety, grade, arrival_date, source_type, source_identifier)
+            )
+        """)
+        conn.execute("""
+            INSERT INTO mandi_prices_source_identity (
+                price_id, market_id, crop_id, variety, grade, arrival_date,
+                min_price_inr_per_kg, modal_price_inr_per_kg, max_price_inr_per_kg,
+                source_type, fetched_at, min_price_inr_per_quintal,
+                modal_price_inr_per_quintal, max_price_inr_per_quintal,
+                price_unit_raw, source_name, source_identifier, source_endpoint
+            )
+            SELECT
+                price_id, market_id, crop_id, variety, grade, arrival_date,
+                min_price_inr_per_kg, modal_price_inr_per_kg, max_price_inr_per_kg,
+                source_type, fetched_at, min_price_inr_per_quintal,
+                modal_price_inr_per_quintal, max_price_inr_per_quintal,
+                price_unit_raw, source_name, source_identifier, source_endpoint
+            FROM mandi_prices
+        """)
+        conn.execute("DROP TABLE mandi_prices")
+        conn.execute("ALTER TABLE mandi_prices_source_identity RENAME TO mandi_prices")
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_mandi_prices_crop_date
+            ON mandi_prices (crop_id, arrival_date)
+        """)
+    return True
 
 
 def get_connection(db_path: Path | str) -> sqlite3.Connection:
