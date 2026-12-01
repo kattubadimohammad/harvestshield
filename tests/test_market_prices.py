@@ -349,7 +349,7 @@ class TestClientErrorHandling:
     def test_http_error_body_redacts_api_key(self) -> None:
         from harvestshield.integrations.market_prices.exceptions import MarketPriceApiError
 
-        response = _mock_response(500)
+        response = _mock_response(404)
         response.text = "upstream echoed test-api-key-do-not-use"
         session = MagicMock()
         session.get.return_value = response
