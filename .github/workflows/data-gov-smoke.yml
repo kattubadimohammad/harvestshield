@@ -68,6 +68,26 @@ jobs:
       - name: Install project
         run: python -m pip install -e .
 
+      - name: Diagnose data.gov.in DNS and HTTPS connectivity
+        shell: bash
+        continue-on-error: true
+        run: |
+          echo "[diagnostic] DNS lookup for api.data.gov.in"
+          if getent ahosts api.data.gov.in; then
+            echo "[diagnostic] DNS lookup succeeded"
+          else
+            echo "::warning::DNS lookup failed for api.data.gov.in"
+          fi
+
+          echo "[diagnostic] HTTPS request to API host (no API key, no application data)"
+          if curl --silent --show-error --location --max-time 15 --output /dev/null \
+            --write-out "HTTP status: %{http_code}; remote IP: %{remote_ip}; TLS verify: %{ssl_verify_result}\n" \
+            https://api.data.gov.in/; then
+            echo "[diagnostic] HTTPS connection established"
+          else
+            echo "::warning::HTTPS connectivity check failed (curl exit $?)"
+          fi
+
       - name: Run live data.gov.in smoke test
         shell: bash
         run: |
