@@ -412,6 +412,10 @@ class TestNormalizer:
         price = normalise_record(self._raw(arrival_date="NOTADATE"), fetch_timestamp_utc=self._NOW)
         assert price is None
 
+    @pytest.mark.parametrize("field,value", [("modal_price", float("nan")), ("modal_price", float("inf")), ("min_price", float("nan")), ("max_price", float("inf"))])
+    def test_non_finite_prices_are_rejected(self, field: str, value: float) -> None:
+        assert normalise_record(self._raw(**{field: value}), fetch_timestamp_utc=self._NOW) is None
+
     def test_zero_modal_price_returns_none(self) -> None:
         price = normalise_record(self._raw(modal_price=0.0), fetch_timestamp_utc=self._NOW)
         assert price is None
@@ -922,6 +926,24 @@ class TestService:
         assert session.get.call_args.kwargs["params"]["filters[state]"] == "Maharashtra"
         assert session.get.call_args.kwargs["params"]["filters[district]"] == "Pune"
         assert session.get.call_args.kwargs["params"]["filters[market]"] == "Pune"
+
+    def test_fetch_and_store_skips_unrequested_commodity(self) -> None:
+        conn = _fresh_conn()
+        _seed_market_and_crop(conn)
+        conn.execute("UPDATE market_locations SET is_verified=1 WHERE market_id='mkt_pune'")
+        session = MagicMock()
+        session.get.return_value = _mock_response(200, {
+            "records": [_make_api_record(commodity="Wheat")]
+        })
+        svc = MandiPriceService(conn, client=_make_client(session=session))
+
+        stored = svc.fetch_and_store_prices(
+            crop_id="tomato_firm_ripe", market_id="mkt_pune",
+            fetch_timestamp_utc=self._NOW,
+        )
+
+        assert stored == []
+        assert conn.execute("SELECT COUNT(*) FROM mandi_prices").fetchone()[0] == 0
 
     def test_fetch_and_store_skips_records_outside_verified_market(self) -> None:
         conn = _fresh_conn()
