@@ -412,6 +412,14 @@ def run_dispatch_optimization(
         "freeze_penalty_config": resolved_freeze_cfg.to_audit_dict(),
         "q10_low_temp_mode": q10_low_temp_mode,
         "q10_high_temp_mode": q10_high_temp_mode,
+        "candidate_market_quotes": [
+            {
+                "target_market_id": cand.market.market_id,
+                "market_quote": cand.market.model_dump(),
+                "market_price_audit": cand.market.market_price_audit,
+            }
+            for cand in candidates
+        ],
         "candidate_weather_audits": [
             {
                 "strategy_type": cand.strategy_type,
