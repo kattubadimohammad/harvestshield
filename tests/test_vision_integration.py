@@ -331,6 +331,7 @@ def test_gemini_timeout_auth_quota_errors_and_api_key_masking(
     secret_key = "AIza-super-secret-do-not-leak"
 
     cfg = VisionConfig(api_key=secret_key, max_retries=1, backoff_seconds=0.0)
+    assert cfg.timeout_seconds == 60.0
     assert secret_key not in repr(cfg)
 
     # Missing API key fails immediately without caller.
