@@ -105,6 +105,8 @@ def main() -> int:
     print(f"[smoke-test] Fetched {len(raw_records)} raw record(s).\n")
     now = datetime.now(tz=timezone.utc)
 
+    valid_count = 0
+    invalid_count = 0
     for i, raw in enumerate(raw_records):
         price = normalise_record(raw, fetch_timestamp_utc=now)
         print(f"  Record {i + 1}:")
@@ -114,6 +116,7 @@ def main() -> int:
         print(f"    Arrival date (raw)    : {raw.arrival_date}")
 
         if price is not None:
+            valid_count += 1
             print(f"    Arrival date (ISO)    : {price.arrival_date_iso}")
             print(f"    Modal price (quintal) : INR {raw.modal_price:.2f} / quintal")
             print(f"    Modal price (kg)      : INR {price.modal_price_inr_per_kg:.4f} / kg")
@@ -126,10 +129,15 @@ def main() -> int:
                   + (f" → crop_id={price.crop_id}" if price.crop_id else ""))
             print(f"    Validation status     : {price.validation_status}")
         else:
+            invalid_count += 1
             print("    [!] Validation FAILED — record not suitable for optimizer use.")
         print()
 
-    print("[smoke-test] Done. API connectivity and response parsing verified.")
+    print(f"[smoke-test] Valid records: {valid_count}; rejected records: {invalid_count}.")
+    if valid_count == 0:
+        print("[smoke-test] FAILED: API responded, but no record passed normalization.")
+        return 2
+    print("[smoke-test] API connectivity and at least one record's parsing/normalization verified.")
     return 0
 
 
