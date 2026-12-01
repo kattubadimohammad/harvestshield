@@ -53,13 +53,13 @@ diagnostic output.
 Run after setting `DATA_GOV_IN_API_KEY`:
 
 ```bash
-python scripts/smoke_test_data_gov.py --commodity Tomato --limit 5
+python scripts/smoke_test_data_gov.py --commodity Tomato --limit 5 --timeout 60
 python scripts/smoke_test_data_gov.py --commodity Onion --state Maharashtra --limit 10
 python scripts/smoke_test_data_gov.py --commodity Spinach --market Delhi --limit 5
 ```
 
 The script prints normalized prices (INR/kg), conversion formula, commodity
-mapping status, and validation status.  The API key is NEVER displayed.
+mapping status, and validation status.  The API key is NEVER displayed. The smoke-test timeout is configurable with `--timeout` (default 60 seconds), and an alternate verified resource endpoint can be supplied with `--base-url` or `DATA_GOV_IN_API_BASE_URL`. The application client also reads `DATA_GOV_IN_API_BASE_URL`; the legacy endpoint remains the default until the portal publishes or confirms a replacement endpoint.
 
 ## Running Tests
 ```bash
