@@ -23,6 +23,10 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime
 
+from harvestshield.integrations.market_prices.agmarknet_v2_client import (
+    AGMARKNET_V2_SOURCE_NAME,
+    AgmarknetV2Client,
+)
 from harvestshield.integrations.market_prices.data_gov_client import (
     DataGovClientConfig,
     DataGovMandiClient,
@@ -58,12 +62,14 @@ class MandiPriceService:
         conn: sqlite3.Connection,
         *,
         client: DataGovMandiClient | None = None,
+        agmarknet_v2_client: AgmarknetV2Client | None = None,
         repository: MandiPriceRepository | None = None,
         fresh_ttl_hours: float = 48.0,
         stale_ttl_hours: float = 168.0,
     ) -> None:
         self._conn = conn
         self._client = client
+        self._agmarknet_v2_client = agmarknet_v2_client
         self._repo = repository or MandiPriceRepository(
             conn,
             fresh_ttl_hours=fresh_ttl_hours,
@@ -187,6 +193,93 @@ class MandiPriceService:
     # ------------------------------------------------------------------
     # Fetch-and-store helpers
     # ------------------------------------------------------------------
+
+    def fetch_and_store_agmarknet_v2_prices(
+        self,
+        *,
+        crop_id: str,
+        market_id: str,
+        fetch_timestamp_utc: datetime | None = None,
+    ) -> list[NormalizedMandiPrice]:
+        """Fetch public AGMARKNET 2.0 last-week prices and persist observations.
+
+        The verified HarvestShield market registry supplies the exact state and
+        AGMARKNET market names. The caller-selected crop_id disambiguates crops
+        such as the two tomato profiles. The endpoint does not report grade or
+        min/max prices, so grade is explicitly recorded as "Not reported" and
+        those bounds remain NULL.
+        """
+        if self._agmarknet_v2_client is None:
+            raise RuntimeError(
+                "MandiPriceService has no AgmarknetV2Client configured. "
+                "Pass agmarknet_v2_client= to fetch AGMARKNET 2.0 prices."
+            )
+        commodity_names = CROP_TO_AGMARKNET_COMMODITIES.get(crop_id, [])
+        if not commodity_names:
+            return []
+        market = self._conn.execute(
+            """
+            SELECT state, district, agmarknet_market_name, is_verified
+            FROM market_locations WHERE market_id = ?
+            """,
+            (market_id,),
+        ).fetchone()
+        if market is None or not market["is_verified"]:
+            raise MarketPriceUnavailableError(
+                f"Market {market_id!r} is missing or not verified; "
+                "refusing to store AGMARKNET 2.0 prices."
+            )
+        fetched_at = fetch_timestamp_utc or datetime.now().astimezone()
+        observations = self._agmarknet_v2_client.fetch_last_week_prices(
+            state_name=market["state"],
+            market_name=market["agmarknet_market_name"],
+            commodity_name=commodity_names[0],
+        )
+        stored: list[NormalizedMandiPrice] = []
+        for observation in observations:
+            # Validate the resolved live catalogue identity against the local
+            # verified registry before attaching a local market_id.
+            if (
+                observation.state.strip().casefold() != market["state"].strip().casefold()
+                or observation.market.strip().casefold()
+                != market["agmarknet_market_name"].strip().casefold()
+                or (
+                    market["district"]
+                    and observation.district
+                    and observation.district.strip().casefold()
+                    != market["district"].strip().casefold()
+                )
+                or observation.commodity.strip().casefold()
+                not in {name.casefold() for name in commodity_names}
+            ):
+                continue
+            price = NormalizedMandiPrice(
+                source_name=AGMARKNET_V2_SOURCE_NAME,
+                resource_id="agmarknet-v2-public",
+                source_identifier="agmarknet-v2-public",
+                source_endpoint=(
+                    "https://api.agmarknet.gov.in/v1/"
+                    "prices-and-arrivals/market-price/lastweek"
+                ),
+                state=observation.state,
+                district=observation.district,
+                agmarknet_market_name=observation.market,
+                market_id=market_id,
+                agmarknet_commodity=observation.commodity,
+                variety=observation.variety,
+                grade="Not reported",
+                crop_id=crop_id,
+                commodity_mapping_status="matched",
+                arrival_date_raw=observation.arrival_date.isoformat(),
+                arrival_date_iso=observation.arrival_date.isoformat(),
+                modal_price_inr_per_quintal=observation.modal_price_inr_per_quintal,
+                modal_price_inr_per_kg=observation.modal_price_inr_per_kg,
+                price_unit_raw=observation.price_unit_raw,
+                fetch_timestamp_utc=fetched_at,
+            )
+            self._repo.upsert(price)
+            stored.append(price)
+        return stored
 
     def fetch_and_store_prices(
         self,
