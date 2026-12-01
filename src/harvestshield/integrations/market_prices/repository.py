@@ -107,9 +107,10 @@ class MandiPriceRepository:
                     min_price_inr_per_kg, modal_price_inr_per_kg,
                     max_price_inr_per_kg, source_type, fetched_at,
                     min_price_inr_per_quintal, modal_price_inr_per_quintal,
-                    max_price_inr_per_quintal, price_unit_raw
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (market_id, crop_id, variety, grade, arrival_date, source_type)
+                    max_price_inr_per_quintal, price_unit_raw,
+                    source_name, source_identifier, source_endpoint
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (market_id, crop_id, variety, grade, arrival_date, source_type, source_identifier)
                 DO UPDATE SET
                     min_price_inr_per_kg = excluded.min_price_inr_per_kg,
                     modal_price_inr_per_kg = excluded.modal_price_inr_per_kg,
@@ -118,7 +119,9 @@ class MandiPriceRepository:
                     min_price_inr_per_quintal = excluded.min_price_inr_per_quintal,
                     modal_price_inr_per_quintal = excluded.modal_price_inr_per_quintal,
                     max_price_inr_per_quintal = excluded.max_price_inr_per_quintal,
-                    price_unit_raw = excluded.price_unit_raw
+                    price_unit_raw = excluded.price_unit_raw,
+                    source_name = excluded.source_name,
+                    source_endpoint = excluded.source_endpoint
                 """,
                 (
                     price.market_id, price.crop_id, price.variety, price.grade,
@@ -126,15 +129,16 @@ class MandiPriceRepository:
                     price.modal_price_inr_per_kg, price.max_price_inr_per_kg,
                     _SOURCE_TYPE, fetch_ts, price.min_price_inr_per_quintal,
                     price.modal_price_inr_per_quintal, price.max_price_inr_per_quintal,
-                    price.price_unit_raw,
+                    price.price_unit_raw, price.source_name, price.source_identifier,
+                    price.source_endpoint,
                 ),
             )
             row = self._conn.execute(
                 """SELECT price_id FROM mandi_prices
                    WHERE market_id=? AND crop_id=? AND variety=? AND grade=?
-                     AND arrival_date=? AND source_type=?""",
+                     AND arrival_date=? AND source_type=? AND source_identifier=?""",
                 (price.market_id, price.crop_id, price.variety, price.grade,
-                 price.arrival_date_iso, _SOURCE_TYPE),
+                 price.arrival_date_iso, _SOURCE_TYPE, price.source_identifier),
             ).fetchone()
         return int(row["price_id"]) if row else None
 
@@ -184,7 +188,8 @@ class MandiPriceRepository:
                 min_price_inr_per_kg, modal_price_inr_per_kg,
                 max_price_inr_per_kg, fetched_at,
                 min_price_inr_per_quintal, modal_price_inr_per_quintal,
-                max_price_inr_per_quintal, price_unit_raw
+                max_price_inr_per_quintal, price_unit_raw,
+                source_name, source_identifier, source_endpoint
             FROM mandi_prices
             WHERE market_id = ?
               AND crop_id = ?
@@ -231,6 +236,10 @@ class MandiPriceRepository:
             max_price_inr_per_quintal=row["max_price_inr_per_quintal"],
             modal_price_inr_per_quintal=row["modal_price_inr_per_quintal"],
             price_unit_raw=row["price_unit_raw"] or "unknown_legacy_unit",
+            source_name=row["source_name"] or DATA_GOV_IN_SOURCE_NAME,
+            resource_id=(row["source_identifier"] or DATA_GOV_IN_RESOURCE_ID),
+            source_identifier=(row["source_identifier"] or DATA_GOV_IN_RESOURCE_ID),
+            source_endpoint=row["source_endpoint"] or "",
             min_price_inr_per_kg=row["min_price_inr_per_kg"],
             max_price_inr_per_kg=row["max_price_inr_per_kg"],
             modal_price_inr_per_kg=row["modal_price_inr_per_kg"],
