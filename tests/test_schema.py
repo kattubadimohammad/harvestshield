@@ -430,3 +430,94 @@ def test_migrate_existing_milestone1_to_3_database_preserves_data_and_is_idempot
     assert reopened.execute("SELECT COUNT(*) FROM harvest_batches").fetchone()[0] == 1
     reopened.close()
 
+
+
+
+def test_mandi_price_source_identity_migration_preserves_legacy_rows_and_allows_new_source(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "legacy_mandi_prices.db"
+    conn = initialize_database(db_path)
+    conn.execute(
+        """INSERT INTO crop_profiles
+           (crop_id, common_name, agmarknet_commodity_name, category,
+            ethylene_profile, default_packaging_type)
+           VALUES ('tomato_migration', 'Tomato Migration', 'Tomato',
+                   'vegetable', 'neutral', 'crate')"""
+    )
+    conn.execute(
+        """INSERT INTO market_locations
+           (market_id, market_name, agmarknet_market_name, district, state,
+            latitude, longitude, is_verified)
+           VALUES ('legacy_market', 'Kolar', 'Kolar APMC', 'Kolar', 'Karnataka',
+                   13.13, 78.13, 1)"""
+    )
+    # Recreate the pre-source-identity table shape to exercise the real upgrade path.
+    conn.execute("DROP TABLE mandi_prices")
+    conn.execute(
+        """
+        CREATE TABLE mandi_prices (
+            price_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            market_id TEXT NOT NULL REFERENCES market_locations(market_id),
+            crop_id TEXT NOT NULL REFERENCES crop_profiles(crop_id),
+            variety TEXT NOT NULL DEFAULT 'Other',
+            grade TEXT NOT NULL DEFAULT 'FAQ',
+            arrival_date TEXT NOT NULL,
+            min_price_inr_per_kg REAL NOT NULL,
+            modal_price_inr_per_kg REAL NOT NULL,
+            max_price_inr_per_kg REAL NOT NULL,
+            source_type TEXT NOT NULL,
+            fetched_at TEXT NOT NULL,
+            UNIQUE (market_id, crop_id, variety, grade, arrival_date, source_type)
+        )
+        """
+    )
+    conn.execute(
+        """INSERT INTO mandi_prices
+           (market_id, crop_id, variety, grade, arrival_date,
+            min_price_inr_per_kg, modal_price_inr_per_kg, max_price_inr_per_kg,
+            source_type, fetched_at)
+           VALUES ('legacy_market', 'tomato_migration', 'Local', 'FAQ',
+                   '2026-11-29', 9.0, 10.0, 11.0,
+                   'observed_agmarknet_api', '2026-11-30T00:00:00Z')"""
+    )
+    conn.commit()
+
+    applied = migrate_database(conn)
+
+    legacy = conn.execute(
+        """SELECT price_id, modal_price_inr_per_kg, source_identifier, source_name
+           FROM mandi_prices"""
+    ).fetchone()
+    assert legacy["price_id"] == 1
+    assert legacy["modal_price_inr_per_kg"] == pytest.approx(10.0)
+    assert legacy["source_identifier"] == "9ef84268-d588-465a-a308-a864a43d0070"
+    assert "data.gov.in" in legacy["source_name"]
+    assert "mandi_prices.source_identity_unique" in applied
+
+    # A second source for the same market/crop/variety/grade/date is retained,
+    # rather than overwriting the migrated legacy observation.
+    conn.execute(
+        """INSERT INTO mandi_prices
+           (market_id, crop_id, variety, grade, arrival_date,
+            min_price_inr_per_kg, modal_price_inr_per_kg, max_price_inr_per_kg,
+            source_type, fetched_at, source_identifier, source_name, source_endpoint)
+           VALUES ('legacy_market', 'tomato_migration', 'Local', 'FAQ',
+                   '2026-11-29', 10.0, 11.0, 12.0,
+                   'observed_agmarknet_api', '2026-11-30T01:00:00Z',
+                   'agmarknet-v2-public', 'AGMARKNET 2.0', '/market-price/lastweek')"""
+    )
+    rows = conn.execute(
+        """SELECT source_identifier, modal_price_inr_per_kg
+           FROM mandi_prices ORDER BY source_identifier"""
+    ).fetchall()
+    assert len(rows) == 2
+    assert {row["source_identifier"] for row in rows} == {
+        "9ef84268-d588-465a-a308-a864a43d0070",
+        "agmarknet-v2-public",
+    }
+
+    # Re-running the migration must be idempotent and preserve both observations.
+    assert migrate_database(conn) == []
+    assert conn.execute("SELECT COUNT(*) FROM mandi_prices").fetchone()[0] == 2
+    conn.close()
