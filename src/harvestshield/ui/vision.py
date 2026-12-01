@@ -1,0 +1,87 @@
+"""Streamlit-facing helpers for batch-linked Gemini Vision assessments."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from typing import Any
+
+from harvestshield.integrations.vision.models import ValidatedVisionAssessment
+from harvestshield.integrations.vision.q_eff_mapper import QEffProposal
+
+
+def list_batches_pending_vision(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Return registered batches that do not yet have a persisted vision assessment."""
+    rows = conn.execute(
+        """
+        SELECT batch_id, batch_label, crop_id, harvest_timestamp,
+               initial_weight_kg, origin_label, human_review_status
+        FROM harvest_batches
+        WHERE ai_assessment_id IS NULL
+        ORDER BY created_at DESC, batch_label ASC
+        """
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def persist_vision_assessment_for_batch(
+    conn: sqlite3.Connection,
+    *,
+    batch_id: str,
+    assessment: ValidatedVisionAssessment,
+    proposal: QEffProposal,
+) -> None:
+    """Attach one validated assessment to an existing registered batch without approving it."""
+    if assessment.batch_id != batch_id:
+        raise ValueError("Assessment batch_id does not match the selected registered batch.")
+
+    audit_payload = {
+        "raw_image_stored": False,
+        "assessment": assessment.model_dump(),
+        "q_eff_proposal": proposal.model_dump(),
+    }
+    with conn:
+        cursor = conn.execute(
+            """
+            UPDATE harvest_batches
+            SET image_sha256 = ?,
+                image_reference = ?,
+                ai_assessment_id = ?,
+                ai_identified_crop = ?,
+                ai_model_name = ?,
+                ai_model_version = ?,
+                ai_assessed_at = ?,
+                ai_ripeness_stage = ?,
+                ai_defect_severity = ?,
+                ai_quality_factor = ?,
+                ai_confidence = ?,
+                ai_uncertainty_flags_json = ?,
+                ai_assessment_json = ?,
+                human_review_status = 'pending_review',
+                human_reviewer_id = NULL,
+                human_review_notes = NULL,
+                human_reviewed_at = NULL,
+                human_override_used = 0
+            WHERE batch_id = ? AND ai_assessment_id IS NULL
+            """,
+            (
+                assessment.image_sha256,
+                assessment.image_reference,
+                assessment.assessment_id,
+                assessment.raw_assessment.identified_crop_name,
+                assessment.model_name,
+                assessment.model_version,
+                assessment.assessed_at,
+                assessment.validated_ripeness_stage,
+                assessment.raw_assessment.defect_severity,
+                proposal.proposed_q_eff,
+                assessment.raw_assessment.overall_confidence,
+                json.dumps(list(assessment.uncertainty_flags)),
+                json.dumps(audit_payload, sort_keys=True),
+                batch_id,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError(
+                "Batch was not found or already has a vision assessment. Refresh the batch list."
+            )
