@@ -49,7 +49,7 @@ class VisionConfig:
     model_name: str = "gemini-3.8-flash"
     timeout_seconds: float = 60.0
     max_retries: int = 2
-    backoff_seconds: float = 0.5
+    backoff_seconds: float = 2.0
     low_confidence_threshold: float = 0.65
 
     def __post_init__(self) -> None:
