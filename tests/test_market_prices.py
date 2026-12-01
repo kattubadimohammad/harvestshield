@@ -786,6 +786,29 @@ class TestService:
         assert quote.market_price_audit is not None
         assert quote.market_price_audit["modal_price_inr_per_quintal"] == 1000.0
 
+    def test_optimizer_rejects_ambiguous_varieties_without_explicit_selection(self) -> None:
+        conn = _fresh_conn()
+        _seed_market_and_crop(conn)
+        repo = MandiPriceRepository(conn)
+        first = self._make_price()
+        second = NormalizedMandiPrice(
+            **{**first.model_dump(), "variety": "Hybrid"}
+        )
+        repo.upsert(first)
+        repo.upsert(second)
+        svc = MandiPriceService(conn, repository=repo)
+        with pytest.raises(MarketPriceUnavailableError, match="Specify a variety"):
+            svc.get_market_quote_input_for_optimizer(
+                market_id="mkt_pune", crop_id="tomato_firm_ripe",
+                now_utc=self._NOW,
+            )
+        selected = svc.get_market_quote_input_for_optimizer(
+            market_id="mkt_pune", crop_id="tomato_firm_ripe",
+            variety="Local", now_utc=self._NOW,
+        )
+        assert selected.market_price_audit is not None
+        assert selected.market_price_audit["variety"] == "Local"
+
     def test_optimizer_adapter_rejects_unverified_market(self) -> None:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
