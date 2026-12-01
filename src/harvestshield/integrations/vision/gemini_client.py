@@ -46,7 +46,7 @@ class VisionConfig:
     """Configuration for Gemini Vision API requests (API key masked in repr)."""
 
     api_key: str | None = field(default=None, repr=False)
-    model_name: str = "gemini-2.5-flash"
+    model_name: str = "gemini-3.8-flash"
     timeout_seconds: float = 15.0
     max_retries: int = 2
     backoff_seconds: float = 0.5
