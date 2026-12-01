@@ -45,7 +45,7 @@ with st.form("harvestshield_register_batch", clear_on_submit=True):
         origin_label = st.text_input("Origin / village / farm", placeholder="e.g. Kolar, Karnataka")
         latitude = st.number_input("Origin latitude", min_value=-90.0, max_value=90.0, value=13.1367, format="%.6f")
         longitude = st.number_input("Origin longitude", min_value=-180.0, max_value=180.0, value=78.1292, format="%.6f")
-    submitted = st.form_submit_button("Register batch", type="primary", use_container_width=True)
+    submitted = st.form_submit_button("Register batch", type="primary", width="stretch")
 
 if submitted:
     harvest_dt = datetime.combine(harvest_date, harvest_time).replace(tzinfo=ZoneInfo("Asia/Kolkata"))
