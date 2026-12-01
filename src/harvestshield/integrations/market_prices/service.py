@@ -229,15 +229,18 @@ class MandiPriceService:
                 "Pass a client= argument to fetch live prices."
             )
 
+        # Unknown crops have no AGMARKNET commodity mapping, so there is
+        # nothing to request or persist. Preserve the empty-result contract
+        # without requiring a market association for a no-op.
+        commodity_names = CROP_TO_AGMARKNET_COMMODITIES.get(crop_id, [])
+        if not commodity_names:
+            return []
+
         if market_id is None:
             raise MarketPriceUnavailableError(
                 "A verified market_id is required to store AGMARKNET prices; "
                 "refusing to return unpersisted records as stored results."
             )
-
-        commodity_names = CROP_TO_AGMARKNET_COMMODITIES.get(crop_id, [])
-        if not commodity_names:
-            return []
 
         # A database market_id is a trusted mapping only when its registry row
         # is verified. Never attach a broad API result set to one market_id.
