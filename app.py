@@ -1,4 +1,4 @@
-"""HarvestShield Streamlit entry point — M6 Task 1 application shell."""
+"""HarvestShield Streamlit entry point — M6 dashboard application shell."""
 
 from __future__ import annotations
 
@@ -21,9 +21,10 @@ history = st.Page("pages/6_Reports_History.py", title="Reports & History", icon=
 st.title("🌾 HarvestShield")
 st.caption("Save More of Every Harvest. Make Smarter Market Decisions. Reduce Food Loss.")
 st.info(
-    "M6 dashboard foundation is being built. These pages are navigation placeholders; "
-    "no batch data, external API calls, AI assessments, or dispatch recommendations "
-    "are created by opening the app."
+    "M6 dashboard implementation is in progress. Batch registration is available; "
+    "quality assessment, market and weather intelligence, dispatch optimization, "
+    "and reporting are still being built. Opening the app does not create batch "
+    "records or trigger external API calls or AI assessments."
 )
 
 navigation = st.navigation(
