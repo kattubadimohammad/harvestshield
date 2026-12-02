@@ -10,6 +10,7 @@ from harvestshield.integrations.vision.exceptions import (
     VisionAuthenticationError,
     VisionError,
     VisionQuotaError,
+    VisionServiceUnavailableError,
     VisionTimeoutError,
     VisionValidationError,
 )
@@ -72,6 +73,7 @@ __all__ = [
     "VisionConfig",
     "VisionError",
     "VisionQuotaError",
+    "VisionServiceUnavailableError",
     "VisionTimeoutError",
     "VisionValidationError",
     "VisualQualityCategory",
