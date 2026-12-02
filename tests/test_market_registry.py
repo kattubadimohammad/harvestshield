@@ -92,3 +92,28 @@ def test_configuration_is_idempotent_and_keeps_existing_coordinates(tmp_path):
     assert row["is_verified"] == 1
     assert conn.execute("SELECT COUNT(*) FROM market_locations").fetchone()[0] == 1
     conn.close()
+
+def test_existing_unverified_market_row_is_reused_without_duplicate(tmp_path):
+    conn = initialize_database(tmp_path / "market.db")
+    conn.execute(
+        """INSERT INTO market_locations
+           (market_id, market_name, agmarknet_market_name, district, state,
+            latitude, longitude, is_verified)
+           VALUES ('existing_kolar', 'Kolar Market', 'Kolar APMC', 'Kolar',
+                   'Karnataka', 13.14, 78.14, 0)"""
+    )
+    conn.commit()
+
+    result = verify_and_configure_kolar_market(conn, FakeCatalogueClient())
+
+    assert result.market_id == "existing_kolar"
+    assert result.created is False
+    rows = conn.execute(
+        "SELECT market_id, latitude, longitude, is_verified FROM market_locations"
+    ).fetchall()
+    assert len(rows) == 1
+    assert rows[0]["market_id"] == "existing_kolar"
+    assert rows[0]["latitude"] == pytest.approx(13.14)
+    assert rows[0]["longitude"] == pytest.approx(78.14)
+    assert rows[0]["is_verified"] == 1
+    conn.close()
