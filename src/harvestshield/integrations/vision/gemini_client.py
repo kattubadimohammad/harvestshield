@@ -219,6 +219,10 @@ class GeminiVisionClient:
                                     raise VisionAuthenticationError(
                                         f"Gemini authentication failed on fallback model: {fallback_msg}"
                                     ) from fallback_exc
+                                if fallback_code in {408, 504} or "DEADLINE_EXCEEDED" in fallback_upper or "TIMEOUT" in fallback_upper:
+                                    raise VisionTimeoutError(
+                                        f"Gemini fallback model request timed out (code={fallback_code}): {fallback_msg}"
+                                    ) from fallback_exc
                                 if not (fallback_code == 503 or "503 UNAVAILABLE" in fallback_upper or "SERVICE_UNAVAILABLE" in fallback_upper):
                                     raise VisionApiError(
                                         f"Gemini fallback model error (code={fallback_code}): {fallback_msg}"
