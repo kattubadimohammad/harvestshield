@@ -353,14 +353,18 @@ def test_gemini_timeout_auth_quota_errors_and_api_key_masking(
         ).assess_produce_image(image_intake=intake, selected_profile=tomato.profile)
     assert attempts["n"] == 2
 
-    # Quota 429 retries then raises VisionQuotaError with secret redacted.
+    # Quota 429 fails immediately (no retry) and redacts the API key.
+    quota_attempts = {"n": 0}
+
     def _quota_caller(m: str, b: bytes, p: str, t: float) -> tuple[str, str | None]:
+        quota_attempts["n"] += 1
         raise RuntimeError(f"429 RESOURCE_EXHAUSTED for key {secret_key}")
 
     with pytest.raises(VisionQuotaError) as quota_exc:
         GeminiVisionClient(
             cfg, backend_caller=_quota_caller, sleep_fn=lambda _: None
         ).assess_produce_image(image_intake=intake, selected_profile=tomato.profile)
+    assert quota_attempts["n"] == 1
     assert secret_key not in str(quota_exc.value)
     assert "[REDACTED]" in str(quota_exc.value)
 
