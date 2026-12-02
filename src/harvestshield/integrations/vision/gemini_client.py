@@ -193,9 +193,37 @@ class GeminiVisionClient:
                     # consume more quota without helping. Fail fast and preserve allowance.
                     raise VisionQuotaError(f"Gemini quota/rate limit exceeded: {msg}") from exc
                 if code == 503 or "503 UNAVAILABLE" in upper or "SERVICE_UNAVAILABLE" in upper:
-                    # Gemini overload is surfaced immediately; avoid repeated requests during an outage.
+                    # A model-specific overload may not affect every supported model.
+                    # Try stable alternatives once each; never persist unless one returns
+                    # a valid response that passes the normal schema and crop validation.
+                    if self._backend_caller is None:
+                        for fallback_model in ("gemini-3.6-flash", "gemini-3.5-flash-lite"):
+                            try:
+                                return self._call_google_genai_sdk(
+                                    model_name=fallback_model,
+                                    jpeg_bytes=jpeg_bytes,
+                                    user_prompt=user_prompt,
+                                    timeout_seconds=self.config.timeout_seconds,
+                                )
+                            except genai_errors.APIError as fallback_exc:
+                                fallback_code = getattr(fallback_exc, "code", None)
+                                fallback_msg = _redact_secret(str(fallback_exc), self.config.api_key)
+                                fallback_upper = fallback_msg.upper()
+                                if fallback_code == 429 or "RESOURCE_EXHAUSTED" in fallback_upper or "QUOTA" in fallback_upper:
+                                    raise VisionQuotaError(
+                                        f"Gemini quota/rate limit exceeded on fallback model: {fallback_msg}"
+                                    ) from fallback_exc
+                                if fallback_code in {401, 403} or "UNAUTHENTICATED" in fallback_upper or "PERMISSION_DENIED" in fallback_upper:
+                                    raise VisionAuthenticationError(
+                                        f"Gemini authentication failed on fallback model: {fallback_msg}"
+                                    ) from fallback_exc
+                                if not (fallback_code == 503 or "503 UNAVAILABLE" in fallback_upper or "SERVICE_UNAVAILABLE" in fallback_upper):
+                                    raise VisionApiError(
+                                        f"Gemini fallback model error (code={fallback_code}): {fallback_msg}"
+                                    ) from fallback_exc
                     raise VisionServiceUnavailableError(
-                        "Gemini is temporarily overloaded (HTTP 503). No assessment was saved; wait 10–15 minutes and try once."
+                        "Gemini primary and fallback models are temporarily unavailable (HTTP 503). "
+                        "No assessment was saved; try again later."
                     ) from exc
                 if code in {408, 504} or "DEADLINE_EXCEEDED" in upper or "TIMEOUT" in upper:
                     last_exc = exc
