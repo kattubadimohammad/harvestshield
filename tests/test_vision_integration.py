@@ -404,7 +404,7 @@ def test_gemini_503_uses_supported_fallback_model(
     )
 
     assert calls == ["gemini-3.8-flash", "gemini-3.6-flash"]
-    assert result.model_name == "gemini-3.8-flash"
+    assert result.model_name == "gemini-3.6-flash"
     assert result.model_version == "gemini-3.6-flash"
 
 
