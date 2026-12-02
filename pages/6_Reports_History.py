@@ -1,7 +1,169 @@
-"""Reports and history page shell."""
+"""Read-only reports, recommendation history, and recorded outcomes."""
+from __future__ import annotations
 
+import pandas as pd
 import streamlit as st
+
+from harvestshield.config import AppConfig
+from harvestshield.db.schema import initialize_database
 
 st.title("Reports & History")
 st.write("Review saved batches, recommendation snapshots, and recorded outcomes.")
-st.info("No database reads or exports are performed from this placeholder.")
+st.caption(
+    "This page reads persisted application records. CSV exports contain only the "
+    "records shown in the selected view; no operational data is changed."
+)
+
+config = AppConfig.from_env()
+conn = None
+try:
+    conn = initialize_database(config.db_path)
+    batches = pd.read_sql_query(
+        """
+        SELECT
+            batch_id AS "Batch ID",
+            batch_label AS "Batch",
+            crop_id AS "Crop",
+            harvest_timestamp AS "Harvest timestamp",
+            initial_weight_kg AS "Initial quantity (kg)",
+            origin_label AS "Origin",
+            ai_assessment_id AS "AI assessment ID",
+            ai_confidence AS "AI confidence",
+            ai_defect_severity AS "AI defect severity",
+            human_review_status AS "Human review status",
+            human_reviewer_id AS "Reviewer ID",
+            human_reviewed_at AS "Reviewed at (UTC)",
+            effective_quality_factor AS "Effective quality factor",
+            created_at AS "Registered at (UTC)"
+        FROM harvest_batches
+        ORDER BY created_at DESC, batch_label ASC
+        """,
+        conn,
+    )
+    recommendations = pd.read_sql_query(
+        """
+        SELECT
+            r.run_id AS "Run ID",
+            b.batch_label AS "Batch",
+            b.batch_id AS "Batch ID",
+            m.market_name AS "Target market",
+            r.strategy_type AS "Strategy",
+            r.rank_order AS "Rank",
+            r.is_feasible AS "Feasible",
+            r.rejection_reason AS "Rejection reason",
+            r.est_road_distance_km AS "Estimated distance (km)",
+            r.est_transit_hours AS "Estimated transit (hours)",
+            r.observed_base_price_inr_per_kg AS "Observed base price (INR/kg)",
+            r.price_basis_type AS "Price basis",
+            r.est_marketable_qty_kg AS "Marketable quantity (kg)",
+            r.est_spoilage_loss_kg AS "Estimated spoilage loss (kg)",
+            r.gross_revenue_inr AS "Estimated gross revenue (INR)",
+            r.net_return_inr AS "Estimated net return (INR)",
+            r.scientific_safety_status AS "Scientific safety status",
+            r.calibration_status AS "Calibration status",
+            r.created_at AS "Saved at (UTC)"
+        FROM dispatch_recommendations r
+        JOIN harvest_batches b ON b.batch_id = r.batch_id
+        JOIN market_locations m ON m.market_id = r.target_market_id
+        ORDER BY r.created_at DESC, r.run_id, r.rank_order
+        """,
+        conn,
+    )
+    outcomes = pd.read_sql_query(
+        """
+        SELECT
+            o.outcome_id AS "Outcome ID",
+            b.batch_label AS "Batch",
+            b.batch_id AS "Batch ID",
+            m.market_name AS "Actual market",
+            o.actual_sold_weight_kg AS "Actual sold quantity (kg)",
+            o.actual_spoilage_kg AS "Actual spoilage (kg)",
+            o.actual_sale_price_inr_per_kg AS "Actual sale price (INR/kg)",
+            o.actual_total_costs_inr AS "Actual total costs (INR)",
+            o.actual_net_return_inr AS "Actual net return (INR)",
+            o.farmer_notes AS "Notes",
+            o.recorded_at AS "Recorded at (UTC)"
+        FROM actual_batch_outcomes o
+        JOIN harvest_batches b ON b.batch_id = o.batch_id
+        JOIN market_locations m ON m.market_id = o.actual_market_id
+        ORDER BY o.recorded_at DESC
+        """,
+        conn,
+    )
+except Exception as exc:
+    st.error("Reports could not be loaded from the application database.")
+    st.caption(f"Diagnostic: {type(exc).__name__}. No records were changed.")
+    st.stop()
+finally:
+    if conn is not None:
+        conn.close()
+
+batch_count = len(batches)
+recommendation_count = len(recommendations)
+outcome_count = len(outcomes)
+c1, c2, c3 = st.columns(3)
+c1.metric("Registered batches", batch_count)
+c2.metric("Saved recommendation records", recommendation_count)
+c3.metric("Recorded outcomes", outcome_count)
+
+if batches.empty:
+    st.info("No registered batches are available yet.")
+else:
+    st.subheader("Batch history")
+    status_values = ["All"] + sorted(
+        str(value) for value in batches["Human review status"].dropna().unique()
+    )
+    selected_status = st.selectbox("Filter by human review status", status_values)
+    batch_view = batches.copy()
+    if selected_status != "All":
+        batch_view = batch_view[
+            batch_view["Human review status"] == selected_status
+        ]
+    st.dataframe(batch_view, use_container_width=True, hide_index=True)
+    st.download_button(
+        "Download batch history (CSV)",
+        data=batch_view.to_csv(index=False).encode("utf-8"),
+        file_name="harvestshield_batch_history.csv",
+        mime="text/csv",
+    )
+
+st.divider()
+st.subheader("Dispatch recommendation history")
+if recommendations.empty:
+    st.info("No dispatch recommendation snapshots have been saved.")
+else:
+    run_ids = ["All"] + sorted(
+        recommendations["Run ID"].dropna().astype(str).unique().tolist(),
+        reverse=True,
+    )
+    selected_run = st.selectbox("Filter by recommendation run", run_ids)
+    recommendation_view = recommendations.copy()
+    if selected_run != "All":
+        recommendation_view = recommendation_view[
+            recommendation_view["Run ID"].astype(str) == selected_run
+        ]
+    st.dataframe(recommendation_view, use_container_width=True, hide_index=True)
+    st.download_button(
+        "Download recommendation history (CSV)",
+        data=recommendation_view.to_csv(index=False).encode("utf-8"),
+        file_name="harvestshield_recommendation_history.csv",
+        mime="text/csv",
+    )
+
+st.divider()
+st.subheader("Recorded actual outcomes")
+if outcomes.empty:
+    st.info("No actual batch outcomes have been recorded.")
+else:
+    st.dataframe(outcomes, use_container_width=True, hide_index=True)
+    st.download_button(
+        "Download actual outcomes (CSV)",
+        data=outcomes.to_csv(index=False).encode("utf-8"),
+        file_name="harvestshield_actual_outcomes.csv",
+        mime="text/csv",
+    )
+
+st.caption(
+    "Historical recommendations are saved snapshots, not live quotes or current dispatch advice. "
+    "AI observations and quality-factor proposals remain subject to the recorded human-review decision."
+)
