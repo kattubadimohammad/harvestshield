@@ -10,10 +10,11 @@ from harvestshield.config import AppConfig
 from harvestshield.db.schema import initialize_database
 from harvestshield.domain.crop_registry import CropRegistry
 from harvestshield.engine import (
-    BatchInput, CostConfigInput, DispatchCandidateInput, PriceAdjustmentConfig,
+    CostConfigInput, DispatchCandidateInput, PriceAdjustmentConfig,
     estimate_road_distance_km, estimate_transit_hours,
     run_dispatch_optimization, save_recommendation_run,
 )
+from harvestshield.integrations.vision.repository import build_batch_input_from_stored_batch
 from harvestshield.integrations.market_prices import MandiPriceService
 from harvestshield.integrations.market_prices.exceptions import MarketPriceError
 from harvestshield.integrations.weather import (
@@ -139,15 +140,10 @@ if submitted:
         action_conn = initialize_database(config.db_path)
         now_utc = datetime.now(timezone.utc)
         crop_entry = CropRegistry.get_active_entry(action_conn, batch_row["crop_id"])
-        batch_input = BatchInput(
-            batch_id=batch_row["batch_id"],
-            crop_id=batch_row["crop_id"],
-            initial_weight_kg=float(batch_row["initial_weight_kg"]),
-            origin_lat=float(batch_row["origin_lat"]),
-            origin_lon=float(batch_row["origin_lon"]),
-            effective_quality_factor=float(batch_row["effective_quality_factor"]),
-            defect_severity=defect,
-            source_review_status=review_status,
+        # Reuse the authoritative persisted-batch eligibility adapter; do not
+        # reconstruct trusted quality fields independently in the page.
+        batch_input = build_batch_input_from_stored_batch(
+            action_conn, str(batch_row["batch_id"])
         )
 
         price_service = MandiPriceService(
