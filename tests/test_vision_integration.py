@@ -408,6 +408,28 @@ def test_gemini_503_uses_supported_fallback_model(
     assert result.model_version == "gemini-3.6-flash"
 
 
+def test_gemini_fallback_deadline_is_reported_as_timeout(
+    seeded_conn: sqlite3.Connection,
+) -> None:
+    tomato = CropRegistry.get_active_entry(seeded_conn, "tomato_firm_ripe")
+    intake = validate_and_sanitize_image(_make_jpeg_bytes())
+    client = GeminiVisionClient(VisionConfig(api_key="test-key"))
+
+    def _fake_sdk_call(*, model_name: str, jpeg_bytes: bytes, user_prompt: str, timeout_seconds: float):
+        from google.genai import errors as genai_errors
+        if model_name == "gemini-3.8-flash":
+            raise genai_errors.APIError(503, {"message": "model overloaded"})
+        raise genai_errors.APIError(504, {"message": "DEADLINE_EXCEEDED"})
+
+    client._call_google_genai_sdk = _fake_sdk_call  # type: ignore[method-assign]
+    with pytest.raises(VisionTimeoutError, match="fallback model request timed out"):
+        client.assess_produce_image(
+            image_intake=intake,
+            selected_profile=tomato.profile,
+            batch_id="fallback_timeout_batch",
+        )
+
+
 def test_gemini_503_service_unavailable_fails_fast_without_retry(
     seeded_conn: sqlite3.Connection,
 ) -> None:
