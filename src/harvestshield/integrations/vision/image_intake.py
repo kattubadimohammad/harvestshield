@@ -8,6 +8,7 @@ import posixpath
 import re
 from dataclasses import dataclass, field
 
+import pillow_avif  # noqa: F401 — registers AVIF decoding with Pillow.
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from harvestshield.integrations.vision.exceptions import (
@@ -28,7 +29,7 @@ class ImageIntakeConfig:
     max_pixels: int = 40_000_000
     resize_max_edge_px: int = 1024
     jpeg_quality: int = 88
-    allowed_formats: tuple[str, ...] = ("JPEG", "PNG", "WEBP")
+    allowed_formats: tuple[str, ...] = ("JPEG", "PNG", "WEBP", "AVIF")
 
 
 @dataclass(frozen=True, slots=True)
