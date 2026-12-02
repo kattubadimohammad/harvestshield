@@ -1,5 +1,3 @@
-google-genai>=1.0.0
-pillow>=10.0.0
-pydantic>=2.6.0
-requests>=2.31.0
-pytest>=8.0.0
+# Install HarvestShield itself and all runtime dependencies declared in pyproject.toml.
+# This includes Streamlit and the src/ package required by the app entry point.
+-e .
