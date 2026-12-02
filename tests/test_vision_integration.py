@@ -31,6 +31,7 @@ from harvestshield.integrations.vision import (
     VisionAuthenticationError,
     VisionConfig,
     VisionQuotaError,
+    VisionServiceUnavailableError,
     VisionTimeoutError,
     VisionValidationError,
     apply_human_vision_review,
@@ -378,6 +379,35 @@ def test_gemini_timeout_auth_quota_errors_and_api_key_masking(
         ).assess_produce_image(image_intake=intake, selected_profile=tomato.profile)
     assert secret_key not in str(auth_exc.value)
 
+
+
+def test_gemini_503_service_unavailable_fails_fast_without_retry(
+    seeded_conn: sqlite3.Connection,
+) -> None:
+    tomato = CropRegistry.get_active_entry(seeded_conn, "tomato_firm_ripe")
+    intake = validate_and_sanitize_image(_make_jpeg_bytes())
+    attempts = {"n": 0}
+    secret_key = "AIza-test-secret-do-not-leak"
+
+    def _overloaded_caller(m: str, b: bytes, p: str, t: float) -> tuple[str, str | None]:
+        attempts["n"] += 1
+        raise RuntimeError(
+            f"503 UNAVAILABLE: model high demand; key={secret_key}"
+        )
+
+    client = GeminiVisionClient(
+        VisionConfig(api_key=secret_key, max_retries=2, backoff_seconds=0.0),
+        backend_caller=_overloaded_caller,
+        sleep_fn=lambda _: None,
+    )
+    with pytest.raises(VisionServiceUnavailableError, match="temporarily overloaded"):
+        client.assess_produce_image(
+            image_intake=intake,
+            selected_profile=tomato.profile,
+        )
+
+    assert attempts["n"] == 1
+    assert secret_key not in str(pytest.raises)  # guard against accidental test-side secret output
 
 def test_manual_override_sqlite_persistence_and_milestone2_bridge(
     seeded_conn: sqlite3.Connection,
