@@ -1,0 +1,94 @@
+"""Tests for live-catalogue-gated market configuration."""
+from dataclasses import dataclass
+
+import pytest
+
+from harvestshield.db.schema import initialize_database
+from harvestshield.integrations.market_prices.market_registry import (
+    verify_and_configure_kolar_market,
+)
+
+
+@dataclass
+class ResolvedMarket:
+    market_id: int = 112
+    market_name: str = "Kolar APMC"
+    state_name: str = "Karnataka"
+    district_name: str = "Kolar"
+
+
+class FakeCatalogueClient:
+    def __init__(self, resolved=None):
+        self.resolved = resolved or ResolvedMarket()
+        self.calls = []
+
+    def resolve_market(self, **kwargs):
+        self.calls.append(kwargs)
+        return self.resolved, {"cmdt_id": 65, "cmdt_name": "Tomato"}
+
+
+def test_kolar_market_is_persisted_only_after_exact_live_catalogue_match(tmp_path):
+    conn = initialize_database(tmp_path / "market.db")
+    client = FakeCatalogueClient()
+
+    result = verify_and_configure_kolar_market(conn, client)
+
+    assert result.created is True
+    assert result.agmarknet_market_id == 112
+    assert client.calls == [{
+        "state_name": "Karnataka",
+        "market_name": "Kolar APMC",
+        "commodity_name": "Tomato",
+    }]
+    row = conn.execute(
+        """SELECT market_id, agmarknet_market_name, district, state,
+                  latitude, longitude, is_verified
+           FROM market_locations WHERE market_id = 'kolar_apmc'"""
+    ).fetchone()
+    assert row["agmarknet_market_name"] == "Kolar APMC"
+    assert row["district"] == "Kolar"
+    assert row["state"] == "Karnataka"
+    assert row["is_verified"] == 1
+    # The point is a documented approximate area reference, not a surveyed pin.
+    assert row["latitude"] == pytest.approx(13.13)
+    assert row["longitude"] == pytest.approx(78.13)
+    conn.close()
+
+
+def test_market_is_not_persisted_when_catalogue_identity_does_not_match(tmp_path):
+    conn = initialize_database(tmp_path / "market.db")
+    client = FakeCatalogueClient(
+        ResolvedMarket(market_id=112, market_name="Kolar Rural", district_name="Kolar")
+    )
+
+    with pytest.raises(ValueError, match="did not match"):
+        verify_and_configure_kolar_market(conn, client)
+
+    count = conn.execute("SELECT COUNT(*) FROM market_locations").fetchone()[0]
+    assert count == 0
+    conn.close()
+
+
+def test_configuration_is_idempotent_and_keeps_existing_coordinates(tmp_path):
+    conn = initialize_database(tmp_path / "market.db")
+    client = FakeCatalogueClient()
+    first = verify_and_configure_kolar_market(conn, client)
+    conn.execute(
+        "UPDATE market_locations SET latitude = 13.135, longitude = 78.135 WHERE market_id = ?",
+        ("kolar_apmc",),
+    )
+    conn.commit()
+
+    second = verify_and_configure_kolar_market(conn, client)
+
+    assert first.created is True
+    assert second.created is False
+    row = conn.execute(
+        "SELECT latitude, longitude, is_verified FROM market_locations WHERE market_id = ?",
+        ("kolar_apmc",),
+    ).fetchone()
+    assert row["latitude"] == pytest.approx(13.135)
+    assert row["longitude"] == pytest.approx(78.135)
+    assert row["is_verified"] == 1
+    assert conn.execute("SELECT COUNT(*) FROM market_locations").fetchone()[0] == 1
+    conn.close()
