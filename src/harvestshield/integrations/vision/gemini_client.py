@@ -20,6 +20,7 @@ from harvestshield.integrations.vision.exceptions import (
     VisionApiError,
     VisionAuthenticationError,
     VisionQuotaError,
+    VisionServiceUnavailableError,
     VisionTimeoutError,
     VisionValidationError,
 )
@@ -191,6 +192,11 @@ class GeminiVisionClient:
                     # Quota failures are not transient retries: another request can
                     # consume more quota without helping. Fail fast and preserve allowance.
                     raise VisionQuotaError(f"Gemini quota/rate limit exceeded: {msg}") from exc
+                if code == 503 or "503 UNAVAILABLE" in upper or "SERVICE_UNAVAILABLE" in upper:
+                    # Gemini overload is surfaced immediately; avoid repeated requests during an outage.
+                    raise VisionServiceUnavailableError(
+                        "Gemini is temporarily overloaded (HTTP 503). No assessment was saved; wait 10–15 minutes and try once."
+                    ) from exc
                 if code in {408, 504} or "DEADLINE_EXCEEDED" in upper or "TIMEOUT" in upper:
                     last_exc = exc
                     if attempt < self.config.max_retries:
@@ -210,6 +216,10 @@ class GeminiVisionClient:
                 if "QUOTA" in upper or "429" in upper or "RESOURCE_EXHAUSTED" in upper:
                     # Do not retry exhausted quotas; surface the reset guidance to the UI.
                     raise VisionQuotaError(f"Gemini quota/rate limit exceeded: {msg}") from exc
+                if "503 UNAVAILABLE" in upper or "SERVICE_UNAVAILABLE" in upper:
+                    raise VisionServiceUnavailableError(
+                        "Gemini is temporarily overloaded (HTTP 503). No assessment was saved; wait 10–15 minutes and try once."
+                    ) from exc
                 if "TIMEOUT" in upper or "DEADLINE_EXCEEDED" in upper:
                     last_exc = exc
                     if attempt < self.config.max_retries:
