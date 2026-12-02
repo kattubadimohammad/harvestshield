@@ -148,7 +148,7 @@ class GeminiVisionClient:
         *,
         jpeg_bytes: bytes,
         user_prompt: str,
-    ) -> tuple[str, str | None]:
+    ) -> tuple[str, str | None, str]:
         if self._backend_caller is None and not (self.config.api_key or "").strip():
             raise VisionAuthenticationError("GEMINI_API_KEY is not configured.")
 
@@ -164,12 +164,13 @@ class GeminiVisionClient:
         last_exc: Exception | None = None
         for attempt in range(self.config.max_retries + 1):
             try:
-                return caller(
+                raw_text, model_version = caller(
                     self.config.model_name,
                     jpeg_bytes,
                     user_prompt,
                     self.config.timeout_seconds,
                 )
+                return raw_text, model_version, self.config.model_name
             except VisionValidationError:
                 raise
             except VisionAuthenticationError:
@@ -199,12 +200,13 @@ class GeminiVisionClient:
                     if self._backend_caller is None:
                         for fallback_model in ("gemini-3.6-flash", "gemini-3.5-flash-lite"):
                             try:
-                                return self._call_google_genai_sdk(
+                                raw_text, model_version = self._call_google_genai_sdk(
                                     model_name=fallback_model,
                                     jpeg_bytes=jpeg_bytes,
                                     user_prompt=user_prompt,
                                     timeout_seconds=self.config.timeout_seconds,
                                 )
+                                return raw_text, model_version, fallback_model
                             except genai_errors.APIError as fallback_exc:
                                 fallback_code = getattr(fallback_exc, "code", None)
                                 fallback_msg = _redact_secret(str(fallback_exc), self.config.api_key)
@@ -272,7 +274,7 @@ class GeminiVisionClient:
     ) -> ValidatedVisionAssessment:
         """Analyze sanitized image bytes via Gemini Vision and validate against crop registry."""
         prompt = _build_user_prompt(selected_profile)
-        raw_text, model_version = self._invoke_with_retries(
+        raw_text, model_version, actual_model_name = self._invoke_with_retries(
             jpeg_bytes=image_intake.sanitized_jpeg_bytes,
             user_prompt=prompt,
         )
@@ -287,7 +289,7 @@ class GeminiVisionClient:
             batch_id=batch_id,
             selected_profile=selected_profile,
             raw=raw_assessment,
-            model_name=self.config.model_name,
+            model_name=actual_model_name,
             model_version=model_version,
             assessed_at=assessed_at,
             image_sha256=image_intake.image_sha256,
