@@ -381,6 +381,33 @@ def test_gemini_timeout_auth_quota_errors_and_api_key_masking(
 
 
 
+def test_gemini_503_uses_supported_fallback_model(
+    seeded_conn: sqlite3.Connection,
+) -> None:
+    tomato = CropRegistry.get_active_entry(seeded_conn, "tomato_firm_ripe")
+    intake = validate_and_sanitize_image(_make_jpeg_bytes())
+    calls: list[str] = []
+    client = GeminiVisionClient(VisionConfig(api_key="test-key"))
+
+    def _fake_sdk_call(*, model_name: str, jpeg_bytes: bytes, user_prompt: str, timeout_seconds: float):
+        calls.append(model_name)
+        if model_name == "gemini-3.8-flash":
+            from google.genai import errors as genai_errors
+            raise genai_errors.APIError(503, {"message": "model overloaded"})
+        return json.dumps(_valid_raw_payload()), model_name
+
+    client._call_google_genai_sdk = _fake_sdk_call  # type: ignore[method-assign]
+    result = client.assess_produce_image(
+        image_intake=intake,
+        selected_profile=tomato.profile,
+        batch_id="fallback_batch",
+    )
+
+    assert calls == ["gemini-3.8-flash", "gemini-3.6-flash"]
+    assert result.model_name == "gemini-3.8-flash"
+    assert result.model_version == "gemini-3.6-flash"
+
+
 def test_gemini_503_service_unavailable_fails_fast_without_retry(
     seeded_conn: sqlite3.Connection,
 ) -> None:
