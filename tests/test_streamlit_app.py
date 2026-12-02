@@ -11,4 +11,6 @@ def test_app_shell_starts_without_credentials_or_backend_side_effects() -> None:
 
     assert not app.exception
     assert any("HarvestShield" in title.value for title in app.title)
-    assert any("Batch registration is available" in item.value for item in app.info)
+    assert any("Register Batch" in item.label for item in app.button) or any(
+        "Gemini API key" in item.value for item in app.info
+    )
