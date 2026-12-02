@@ -69,8 +69,8 @@ st.caption(
 
 uploaded = st.file_uploader(
     "Upload produce image",
-    type=["jpg", "jpeg", "png", "webp"],
-    help="Maximum 5 MB. The image is sanitized and resized before analysis; the original image is not stored.",
+    type=["jpg", "jpeg", "png", "webp", "avif"],
+    help="Maximum 5 MB. JPEG, PNG, WEBP and AVIF are supported. The image is sanitized and resized before analysis; the original image is not stored.",
     max_upload_size=5,
 )
 
