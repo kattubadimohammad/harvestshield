@@ -7,7 +7,11 @@ import streamlit as st
 from harvestshield.config import AppConfig
 from harvestshield.db.schema import initialize_database
 from harvestshield.domain.crop_registry import CropRegistry
-from harvestshield.integrations.vision.exceptions import VisionError, VisionQuotaError
+from harvestshield.integrations.vision.exceptions import (
+    VisionError,
+    VisionQuotaError,
+    VisionServiceUnavailableError,
+)
 from harvestshield.integrations.vision.gemini_client import GeminiVisionClient, VisionConfig
 from harvestshield.integrations.vision.image_intake import validate_and_sanitize_image
 from harvestshield.integrations.vision.q_eff_mapper import propose_uncalibrated_q_eff
@@ -162,6 +166,10 @@ if st.button("Assess visible quality", type="primary", disabled=uploaded is None
         for disclaimer in assessment.disclaimers:
             st.caption(disclaimer)
 
+    except VisionServiceUnavailableError as exc:
+        st.error("Gemini is temporarily busy (HTTP 503). No AI assessment was saved.")
+        st.warning("Please wait 10–15 minutes, then retry once. Repeated clicks while the model is overloaded are unlikely to help.")
+        st.caption(str(exc))
     except VisionQuotaError as exc:
         st.error("Gemini quota or rate limit reached. No assessment was saved.")
         st.warning(
