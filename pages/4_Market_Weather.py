@@ -14,6 +14,9 @@ from harvestshield.config import AppConfig
 from harvestshield.db.schema import initialize_database
 from harvestshield.integrations.market_prices import AgmarknetV2Client, MandiPriceService
 from harvestshield.integrations.market_prices.exceptions import MarketPriceError
+from harvestshield.integrations.market_prices.market_registry import (
+    verify_and_configure_kolar_market,
+)
 from harvestshield.integrations.weather import (
     OpenMeteoClient,
     WeatherError,
@@ -113,8 +116,31 @@ st.markdown("### Mandi price observations")
 if not markets:
     st.info(
         "No verified mandi markets are configured in this database yet. "
-        "Price retrieval is therefore unavailable; no market or price has been assumed."
+        "You can verify Kolar APMC against the live AGMARKNET state/market/commodity "
+        "catalogue before adding it to this database."
     )
+    st.caption(
+        "Kolar APMC is the initial configured market. Its map point is an approximate "
+        "Kolar market-area reference used for distance estimates, not a surveyed gate coordinate."
+    )
+    if st.button("Verify and configure Kolar APMC", type="primary"):
+        try:
+            configured = verify_and_configure_kolar_market(
+                conn, AgmarknetV2Client()
+            )
+            st.success(
+                f"{configured.market_name} verified in the live AGMARKNET catalogue "
+                f"(market ID {configured.agmarknet_market_id}) and saved."
+            )
+            st.rerun()
+        except MarketPriceError as exc:
+            st.warning(f"AGMARKNET market verification is unavailable: {exc}")
+        except ValueError as exc:
+            st.error(f"Market configuration was rejected: {exc}")
+        except Exception:
+            st.error(
+                "Kolar APMC could not be configured. No unverified market was saved."
+            )
 else:
     market_labels = {
         f"{row['market_name']} · {row['district']}, {row['state']}": row
@@ -126,6 +152,11 @@ else:
         "AGMARKNET 2.0 public last-week endpoint. Values marked NR or missing by the "
         "source are omitted, never replaced. Grade is reported as 'Not reported' by this endpoint."
     )
+    if market["market_id"] == "kolar_apmc":
+        st.caption(
+            "Location accuracy: approximate Kolar market-area reference point; "
+            "do not interpret optimizer distance as surveyed gate-to-gate distance."
+        )
     if st.button("Fetch last-week mandi prices", width="stretch"):
         try:
             service = MandiPriceService(
