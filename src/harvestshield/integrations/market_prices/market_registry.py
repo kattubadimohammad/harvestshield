@@ -69,41 +69,58 @@ def verify_and_configure_kolar_market(
         raise ValueError("AGMARKNET catalogue identity did not match the Kolar APMC configuration.")
 
     existing = conn.execute(
-        "SELECT market_id FROM market_locations WHERE market_id = ?",
-        (KOLAR_APMC["market_id"],),
-    ).fetchone()
-    conn.execute(
         """
-        INSERT INTO market_locations (
-            market_id, market_name, agmarknet_market_name, district, state,
-            latitude, longitude, default_commission_pct, default_cess_pct,
-            is_verified
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-        ON CONFLICT(market_id) DO UPDATE SET
-            market_name = excluded.market_name,
-            agmarknet_market_name = excluded.agmarknet_market_name,
-            district = excluded.district,
-            state = excluded.state,
-            is_verified = 1
+        SELECT market_id FROM market_locations
+        WHERE agmarknet_market_name = ? AND district = ? AND state = ?
         """,
         (
-            KOLAR_APMC["market_id"],
-            KOLAR_APMC["market_name"],
             str(getattr(resolved, "market_name")),
             KOLAR_APMC["district_name"],
             KOLAR_APMC["state_name"],
-            KOLAR_APMC["latitude"],
-            KOLAR_APMC["longitude"],
-            KOLAR_APMC["default_commission_pct"],
-            KOLAR_APMC["default_cess_pct"],
         ),
-    )
+    ).fetchone()
+    if existing is not None:
+        # Reuse the existing logical market row so the table's natural unique
+        # key is respected and any previously curated coordinates are retained.
+        conn.execute(
+            """
+            UPDATE market_locations
+            SET is_verified = 1
+            WHERE market_id = ?
+            """,
+            (existing["market_id"],),
+        )
+        local_market_id = str(existing["market_id"])
+        created = False
+    else:
+        conn.execute(
+            """
+            INSERT INTO market_locations (
+                market_id, market_name, agmarknet_market_name, district, state,
+                latitude, longitude, default_commission_pct, default_cess_pct,
+                is_verified
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+            """,
+            (
+                KOLAR_APMC["market_id"],
+                KOLAR_APMC["market_name"],
+                str(getattr(resolved, "market_name")),
+                KOLAR_APMC["district_name"],
+                KOLAR_APMC["state_name"],
+                KOLAR_APMC["latitude"],
+                KOLAR_APMC["longitude"],
+                KOLAR_APMC["default_commission_pct"],
+                KOLAR_APMC["default_cess_pct"],
+            ),
+        )
+        local_market_id = KOLAR_APMC["market_id"]
+        created = True
     conn.commit()
     return MarketBootstrapResult(
-        market_id=KOLAR_APMC["market_id"],
+        market_id=local_market_id,
         market_name=KOLAR_APMC["market_name"],
         state=KOLAR_APMC["state_name"],
         district=KOLAR_APMC["district_name"],
         agmarknet_market_id=int(getattr(resolved, "market_id")),
-        created=existing is None,
+        created=created,
     )
