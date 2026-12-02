@@ -188,10 +188,8 @@ class GeminiVisionClient:
                 if code in {401, 403} or "API_KEY_INVALID" in upper or "UNAUTHENTICATED" in upper or "PERMISSION_DENIED" in upper:
                     raise VisionAuthenticationError(f"Gemini authentication failed: {msg}") from exc
                 if code == 429 or "RESOURCE_EXHAUSTED" in upper or "QUOTA" in upper:
-                    last_exc = exc
-                    if attempt < self.config.max_retries:
-                        self._sleep(self.config.backoff_seconds * (2**attempt))
-                        continue
+                    # Quota failures are not transient retries: another request can
+                    # consume more quota without helping. Fail fast and preserve allowance.
                     raise VisionQuotaError(f"Gemini quota/rate limit exceeded: {msg}") from exc
                 if code in {408, 504} or "DEADLINE_EXCEEDED" in upper or "TIMEOUT" in upper:
                     last_exc = exc
@@ -210,10 +208,7 @@ class GeminiVisionClient:
                 if "API_KEY" in upper and ("INVALID" in upper or "MISSING" in upper or "AUTH" in upper):
                     raise VisionAuthenticationError(f"Gemini authentication failed: {msg}") from exc
                 if "QUOTA" in upper or "429" in upper or "RESOURCE_EXHAUSTED" in upper:
-                    last_exc = exc
-                    if attempt < self.config.max_retries:
-                        self._sleep(self.config.backoff_seconds * (2**attempt))
-                        continue
+                    # Do not retry exhausted quotas; surface the reset guidance to the UI.
                     raise VisionQuotaError(f"Gemini quota/rate limit exceeded: {msg}") from exc
                 if "TIMEOUT" in upper or "DEADLINE_EXCEEDED" in upper:
                     last_exc = exc
