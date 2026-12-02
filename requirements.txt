@@ -1,3 +1,4 @@
 # Install HarvestShield itself and all runtime dependencies declared in pyproject.toml.
 # This includes Streamlit and the src/ package required by the app entry point.
 -e .
+pillow-avif-plugin>=1.4.6
