@@ -11,6 +11,7 @@ from harvestshield.integrations.vision.exceptions import (
     VisionError,
     VisionQuotaError,
     VisionServiceUnavailableError,
+    VisionTimeoutError,
 )
 from harvestshield.integrations.vision.gemini_client import GeminiVisionClient, VisionConfig
 from harvestshield.integrations.vision.image_intake import validate_and_sanitize_image
@@ -177,6 +178,13 @@ if st.button("Assess visible quality", type="primary", disabled=uploaded is None
             "Repeated retries will not restore quota."
         )
         st.caption(str(exc))
+    except VisionTimeoutError as exc:
+        st.error("Gemini took too long to respond. No AI assessment was saved.")
+        st.warning(
+            "Wait a few minutes before trying again. If this continues, check the Gemini API "
+            "model availability and request limits."
+        )
+        st.caption(str(exc))
     except (ValueError, VisionError) as exc:
         st.error(f"Assessment could not be completed: {exc}")
     except Exception:
@@ -186,6 +194,6 @@ if st.button("Assess visible quality", type="primary", disabled=uploaded is None
         )
 
 st.caption(
-    "The AI result remains pending human review. The quality-factor proposal is an "
-    "uncalibrated heuristic, not a measured or scientifically calibrated quality score."
+    "Only a successfully saved AI assessment can enter human review. Any quality-factor "
+    "proposal is an uncalibrated heuristic, not a measured or scientifically calibrated quality score."
 )
