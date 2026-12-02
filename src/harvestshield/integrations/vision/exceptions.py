@@ -31,6 +31,10 @@ class VisionQuotaError(VisionError):
     """Raised when Gemini API quota or rate limits are exhausted."""
 
 
+class VisionServiceUnavailableError(VisionError):
+    """Raised when Gemini reports temporary service overload (HTTP 503)."""
+
+
 class VisionTimeoutError(VisionError):
     """Raised when Gemini API requests time out after configured retries."""
 
