@@ -400,14 +400,14 @@ def test_gemini_503_service_unavailable_fails_fast_without_retry(
         backend_caller=_overloaded_caller,
         sleep_fn=lambda _: None,
     )
-    with pytest.raises(VisionServiceUnavailableError, match="temporarily overloaded"):
+    with pytest.raises(VisionServiceUnavailableError, match="temporarily overloaded") as exc_info:
         client.assess_produce_image(
             image_intake=intake,
             selected_profile=tomato.profile,
         )
 
     assert attempts["n"] == 1
-    assert secret_key not in str(pytest.raises)  # guard against accidental test-side secret output
+    assert secret_key not in str(exc_info.value)
 
 def test_manual_override_sqlite_persistence_and_milestone2_bridge(
     seeded_conn: sqlite3.Connection,
