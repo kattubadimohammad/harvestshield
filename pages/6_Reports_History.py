@@ -119,7 +119,7 @@ else:
         batch_view = batch_view[
             batch_view["Human review status"] == selected_status
         ]
-    st.dataframe(batch_view, use_container_width=True, hide_index=True)
+    st.dataframe(batch_view, width="stretch", hide_index=True)
     st.download_button(
         "Download batch history (CSV)",
         data=batch_view.to_csv(index=False).encode("utf-8"),
@@ -142,7 +142,7 @@ else:
         recommendation_view = recommendation_view[
             recommendation_view["Run ID"].astype(str) == selected_run
         ]
-    st.dataframe(recommendation_view, use_container_width=True, hide_index=True)
+    st.dataframe(recommendation_view, width="stretch", hide_index=True)
     st.download_button(
         "Download recommendation history (CSV)",
         data=recommendation_view.to_csv(index=False).encode("utf-8"),
@@ -155,7 +155,7 @@ st.subheader("Recorded actual outcomes")
 if outcomes.empty:
     st.info("No actual batch outcomes have been recorded.")
 else:
-    st.dataframe(outcomes, use_container_width=True, hide_index=True)
+    st.dataframe(outcomes, width="stretch", hide_index=True)
     st.download_button(
         "Download actual outcomes (CSV)",
         data=outcomes.to_csv(index=False).encode("utf-8"),
