@@ -135,6 +135,20 @@ class MandiPriceService:
 
         return price
 
+    def list_crop_market_observations(
+        self,
+        *,
+        crop_id: str,
+        market_ids: list[str] | None = None,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, object]]:
+        """List latest persisted observations per verified market and variety."""
+        return self._repo.list_latest_observations(
+            crop_id=crop_id,
+            market_ids=market_ids,
+            now_utc=now_utc,
+        )
+
     def get_market_quote_input_for_optimizer(
         self,
         *,

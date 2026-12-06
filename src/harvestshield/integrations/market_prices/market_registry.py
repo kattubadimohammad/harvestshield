@@ -42,31 +42,52 @@ KOLAR_APMC = {
 }
 
 
-def verify_and_configure_kolar_market(
+def verify_and_register_market(
     conn: sqlite3.Connection,
     client: MarketCatalogueClient,
+    *,
+    market_id: str,
+    market_name: str,
+    state_name: str,
+    district_name: str,
+    latitude: float,
+    longitude: float,
+    commodity_name: str = "Tomato",
+    default_commission_pct: float = 0.0,
+    default_cess_pct: float = 0.0,
 ) -> MarketBootstrapResult:
-    """Resolve Kolar APMC against the live AGMARKNET catalogue, then upsert it.
+    """Resolve a target mandi against the live AGMARKNET catalogue, then upsert it.
 
     No local market is marked verified unless the live public catalogue returns
-    one exact market, state and commodity match. Coordinates remain explicitly
-    approximate and are not part of AGMARKNET identity verification.
+    one exact market, state, and commodity match. Coordinates must be explicitly
+    supplied by the caller and are never fabricated.
     """
+    clean_market_id = market_id.strip()
+    clean_market_name = market_name.strip()
+    clean_state = state_name.strip()
+    clean_district = district_name.strip()
+    if not clean_market_id or not clean_market_name or not clean_state or not clean_district:
+        raise ValueError("market_id, market_name, state_name, and district_name are required.")
+    if not (-90.0 <= latitude <= 90.0) or not (-180.0 <= longitude <= 180.0):
+        raise ValueError("Latitude must be in [-90, 90] and longitude in [-180, 180].")
+    if not (0.0 <= default_commission_pct <= 100.0) or not (0.0 <= default_cess_pct <= 100.0):
+        raise ValueError("Commission and cess percentages must be in [0, 100].")
+
     resolved, _commodity = client.resolve_market(
-        state_name=KOLAR_APMC["state_name"],
-        market_name=KOLAR_APMC["market_name"],
-        commodity_name="Tomato",
+        state_name=clean_state,
+        market_name=clean_market_name,
+        commodity_name=commodity_name,
     )
+    resolved_district = str(getattr(resolved, "district_name", "") or "").strip()
     if (
-        str(getattr(resolved, "state_name", "")).strip().casefold()
-        != KOLAR_APMC["state_name"].casefold()
-        or str(getattr(resolved, "market_name", "")).strip().casefold()
-        != KOLAR_APMC["market_name"].casefold()
-        or str(getattr(resolved, "district_name", "") or "").strip().casefold()
-        != KOLAR_APMC["district_name"].casefold()
+        str(getattr(resolved, "state_name", "")).strip().casefold() != clean_state.casefold()
+        or str(getattr(resolved, "market_name", "")).strip().casefold() != clean_market_name.casefold()
+        or (resolved_district and resolved_district.casefold() != clean_district.casefold())
         or int(getattr(resolved, "market_id", 0)) <= 0
     ):
-        raise ValueError("AGMARKNET catalogue identity did not match the Kolar APMC configuration.")
+        raise ValueError(
+            f"AGMARKNET catalogue identity did not match {clean_market_name} ({clean_district}, {clean_state})."
+        )
 
     existing = conn.execute(
         """
@@ -75,8 +96,8 @@ def verify_and_configure_kolar_market(
         """,
         (
             str(getattr(resolved, "market_name")),
-            KOLAR_APMC["district_name"],
-            KOLAR_APMC["state_name"],
+            clean_district,
+            clean_state,
         ),
     ).fetchone()
     if existing is not None:
@@ -102,25 +123,45 @@ def verify_and_configure_kolar_market(
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
             """,
             (
-                KOLAR_APMC["market_id"],
-                KOLAR_APMC["market_name"],
+                clean_market_id,
+                clean_market_name,
                 str(getattr(resolved, "market_name")),
-                KOLAR_APMC["district_name"],
-                KOLAR_APMC["state_name"],
-                KOLAR_APMC["latitude"],
-                KOLAR_APMC["longitude"],
-                KOLAR_APMC["default_commission_pct"],
-                KOLAR_APMC["default_cess_pct"],
+                clean_district,
+                clean_state,
+                float(latitude),
+                float(longitude),
+                float(default_commission_pct),
+                float(default_cess_pct),
             ),
         )
-        local_market_id = KOLAR_APMC["market_id"]
+        local_market_id = clean_market_id
         created = True
     conn.commit()
     return MarketBootstrapResult(
         market_id=local_market_id,
-        market_name=KOLAR_APMC["market_name"],
-        state=KOLAR_APMC["state_name"],
-        district=KOLAR_APMC["district_name"],
+        market_name=clean_market_name,
+        state=clean_state,
+        district=clean_district,
         agmarknet_market_id=int(getattr(resolved, "market_id")),
         created=created,
+    )
+
+
+def verify_and_configure_kolar_market(
+    conn: sqlite3.Connection,
+    client: MarketCatalogueClient,
+) -> MarketBootstrapResult:
+    """Resolve Kolar APMC against the live AGMARKNET catalogue, then upsert it."""
+    return verify_and_register_market(
+        conn,
+        client,
+        market_id=str(KOLAR_APMC["market_id"]),
+        market_name=str(KOLAR_APMC["market_name"]),
+        state_name=str(KOLAR_APMC["state_name"]),
+        district_name=str(KOLAR_APMC["district_name"]),
+        latitude=float(KOLAR_APMC["latitude"]),
+        longitude=float(KOLAR_APMC["longitude"]),
+        commodity_name="Tomato",
+        default_commission_pct=float(KOLAR_APMC["default_commission_pct"]),
+        default_cess_pct=float(KOLAR_APMC["default_cess_pct"]),
     )

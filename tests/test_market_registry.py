@@ -6,6 +6,7 @@ import pytest
 from harvestshield.db.schema import initialize_database
 from harvestshield.integrations.market_prices.market_registry import (
     verify_and_configure_kolar_market,
+    verify_and_register_market,
 )
 
 
@@ -116,4 +117,55 @@ def test_existing_unverified_market_row_is_reused_without_duplicate(tmp_path):
     assert rows[0]["latitude"] == pytest.approx(13.14)
     assert rows[0]["longitude"] == pytest.approx(78.14)
     assert rows[0]["is_verified"] == 1
+    conn.close()
+
+
+def test_verify_and_register_additional_market_for_multi_market_comparison(tmp_path):
+    conn = initialize_database(tmp_path / "market.db")
+    verify_and_configure_kolar_market(conn, FakeCatalogueClient())
+
+    bengaluru_client = FakeCatalogueClient(
+        ResolvedMarket(
+            market_id=205,
+            market_name="Bengaluru",
+            state_name="Karnataka",
+            district_name="Bengaluru",
+        )
+    )
+    res = verify_and_register_market(
+        conn,
+        bengaluru_client,
+        market_id="bengaluru_apmc",
+        market_name="Bengaluru",
+        state_name="Karnataka",
+        district_name="Bengaluru",
+        latitude=12.9716,
+        longitude=77.5946,
+        default_commission_pct=2.0,
+    )
+
+    assert res.created is True
+    assert res.market_id == "bengaluru_apmc"
+    assert res.agmarknet_market_id == 205
+    count = conn.execute(
+        "SELECT COUNT(*) FROM market_locations WHERE is_verified = 1"
+    ).fetchone()[0]
+    assert count == 2
+    conn.close()
+
+
+def test_verify_and_register_market_rejects_invalid_coordinates(tmp_path):
+    conn = initialize_database(tmp_path / "market.db")
+    with pytest.raises(ValueError, match="Latitude"):
+        verify_and_register_market(
+            conn,
+            FakeCatalogueClient(),
+            market_id="bad_mkt",
+            market_name="Kolar APMC",
+            state_name="Karnataka",
+            district_name="Kolar",
+            latitude=120.0,
+            longitude=78.0,
+        )
+    assert conn.execute("SELECT COUNT(*) FROM market_locations").fetchone()[0] == 0
     conn.close()

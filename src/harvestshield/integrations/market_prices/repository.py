@@ -270,6 +270,79 @@ class MandiPriceRepository:
             stale_ttl_hours=self._stale_ttl_hours,
         )
 
+    def list_latest_observations(
+        self,
+        *,
+        crop_id: str,
+        market_ids: list[str] | None = None,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, object]]:
+        """List the latest stored observation per (market_id, variety, grade) for a crop."""
+        if now_utc is None:
+            now_utc = _now_utc()
+        params: list[object] = [crop_id, _SOURCE_TYPE]
+        market_clause = ""
+        if market_ids:
+            placeholders = ", ".join("?" for _ in market_ids)
+            market_clause = f" AND p.market_id IN ({placeholders})"
+            params.extend(market_ids)
+        rows = self._conn.execute(
+            f"""
+            SELECT
+                p.market_id,
+                m.market_name,
+                m.district,
+                m.state,
+                p.variety,
+                p.grade,
+                p.arrival_date,
+                p.modal_price_inr_per_quintal,
+                p.modal_price_inr_per_kg,
+                p.price_unit_raw,
+                p.source_name,
+                p.fetched_at
+            FROM mandi_prices p
+            JOIN market_locations m ON m.market_id = p.market_id
+            WHERE p.crop_id = ?
+              AND p.source_type = ?
+              AND m.is_verified = 1{market_clause}
+            ORDER BY p.arrival_date DESC, p.fetched_at DESC, m.market_name ASC, p.variety ASC
+            """,
+            params,
+        ).fetchall()
+        seen: set[tuple[str, str, str]] = set()
+        results: list[dict[str, object]] = []
+        for row in rows:
+            key = (str(row["market_id"]), str(row["variety"]), str(row["grade"]))
+            if key in seen:
+                continue
+            seen.add(key)
+            freshness = _classify_freshness(
+                str(row["arrival_date"]),
+                now_utc=now_utc,
+                fresh_ttl_hours=self._fresh_ttl_hours,
+                stale_ttl_hours=self._stale_ttl_hours,
+            )
+            results.append(
+                {
+                    "market_id": str(row["market_id"]),
+                    "market_name": str(row["market_name"]),
+                    "district": str(row["district"]),
+                    "state": str(row["state"]),
+                    "variety": str(row["variety"]),
+                    "grade": str(row["grade"]),
+                    "arrival_date": str(row["arrival_date"]),
+                    "modal_price_inr_per_quintal": row["modal_price_inr_per_quintal"],
+                    "modal_price_inr_per_kg": float(row["modal_price_inr_per_kg"]),
+                    "price_unit_raw": str(row["price_unit_raw"] or "Rs./Quintal"),
+                    "source_name": str(row["source_name"] or DATA_GOV_IN_SOURCE_NAME),
+                    "fetched_at": str(row["fetched_at"]),
+                    "freshness_status": freshness,
+                    "is_historical": freshness == "stale",
+                }
+            )
+        return results
+
 
 # ---------------------------------------------------------------------------
 # Internal helpers
