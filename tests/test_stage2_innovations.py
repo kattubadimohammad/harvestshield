@@ -1,0 +1,207 @@
+"""Stage 2 tests: multi-market variety selection, explainability card, and review diff."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+from streamlit.testing.v1 import AppTest
+
+from harvestshield.db.schema import initialize_database
+from harvestshield.domain.crop_registry import CropRegistry
+from harvestshield.integrations.market_prices.exceptions import MarketPriceUnavailableError
+from harvestshield.integrations.market_prices.models import NormalizedMandiPrice
+from harvestshield.integrations.market_prices.service import MandiPriceService
+from harvestshield.ui.explainability import (
+    build_explainable_quality_card,
+    build_human_review_diff,
+)
+
+
+def _seed_two_markets_and_prices(db_path: Path) -> None:
+    conn = initialize_database(db_path)
+    try:
+        CropRegistry.seed_defaults(conn)
+        conn.executemany(
+            """
+            INSERT INTO market_locations (
+                market_id, market_name, agmarknet_market_name, district, state,
+                latitude, longitude, default_commission_pct, default_cess_pct, is_verified
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, 0.0, 1)
+            """,
+            [
+                ("kolar_apmc", "Kolar APMC", "Kolar APMC", "Kolar", "Karnataka", 13.13, 78.13),
+                ("bengaluru_apmc", "Bengaluru APMC", "Bengaluru", "Bengaluru", "Karnataka", 12.9716, 77.5946),
+            ],
+        )
+        conn.execute(
+            """
+            INSERT INTO harvest_batches (
+                batch_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
+                origin_label, origin_lat, origin_lon, ai_assessment_id,
+                ai_quality_factor, ai_confidence, ai_defect_severity,
+                human_review_status, effective_quality_factor
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'accepted_unmodified', ?)
+            """,
+            (
+                "batch-stage2-001",
+                "tomato_firm_ripe",
+                "Stage 2 Tomato Lot",
+                "2026-12-05T08:00:00+05:30",
+                100.0,
+                "Kolar, Karnataka",
+                13.1367,
+                78.1292,
+                "assess-stage2-001",
+                0.90,
+                0.85,
+                "low",
+                0.90,
+            ),
+        )
+        now_utc = datetime.now(timezone.utc)
+        fresh_date = now_utc.date().isoformat()
+        stale_date = (now_utc.date() - timedelta(days=14)).isoformat()
+
+        service = MandiPriceService(conn)
+        for market_id, market_name, district, variety, arr_date, modal_q in [
+            ("kolar_apmc", "Kolar APMC", "Kolar", "Local", fresh_date, 1800.0),
+            ("kolar_apmc", "Kolar APMC", "Kolar", "Hybrid", fresh_date, 2200.0),
+            ("bengaluru_apmc", "Bengaluru APMC", "Bengaluru", "Hybrid", fresh_date, 2600.0),
+            ("bengaluru_apmc", "Bengaluru APMC", "Bengaluru", "Desi", stale_date, 1500.0),
+        ]:
+            service._repo.upsert(
+                NormalizedMandiPrice(
+                    state="Karnataka",
+                    district=district,
+                    agmarknet_market_name=market_name,
+                    market_id=market_id,
+                    agmarknet_commodity="Tomato",
+                    variety=variety,
+                    grade="Not reported",
+                    crop_id="tomato_firm_ripe",
+                    commodity_mapping_status="matched",
+                    arrival_date_raw=arr_date,
+                    arrival_date_iso=arr_date,
+                    modal_price_inr_per_quintal=modal_q,
+                    modal_price_inr_per_kg=modal_q / 100.0,
+                    price_unit_raw="Rs./Quintal",
+                    source_name="AGMARKNET 2.0",
+                    resource_id="agmarknet-v2-public",
+                    source_identifier="agmarknet-v2-public",
+                    source_endpoint="https://api.agmarknet.gov.in/v1/prices-and-arrivals/market-price/lastweek",
+                    fetch_timestamp_utc=now_utc,
+                )
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_multi_market_variety_listing_and_explicit_variety_selection(tmp_path: Path) -> None:
+    db_path = tmp_path / "stage2_prices.db"
+    _seed_two_markets_and_prices(db_path)
+
+    conn = initialize_database(db_path)
+    try:
+        service = MandiPriceService(conn)
+        now_utc = datetime.now(timezone.utc)
+        obs = service.list_crop_market_observations(crop_id="tomato_firm_ripe", now_utc=now_utc)
+        assert len(obs) == 4
+        stale_items = [item for item in obs if item["variety"] == "Desi"]
+        assert len(stale_items) == 1
+        assert stale_items[0]["freshness_status"] == "stale"
+        assert stale_items[0]["is_historical"] is True
+
+        # Without variety on Kolar APMC (which has Local & Hybrid on same date), fail closed.
+        with pytest.raises(MarketPriceUnavailableError, match="Multiple varieties"):
+            service.get_market_quote_input_for_optimizer(
+                market_id="kolar_apmc", crop_id="tomato_firm_ripe", now_utc=now_utc
+            )
+
+        # With explicit variety="Hybrid", both Kolar & Bengaluru resolve cleanly.
+        kolar_quote = service.get_market_quote_input_for_optimizer(
+            market_id="kolar_apmc", crop_id="tomato_firm_ripe", variety="Hybrid", now_utc=now_utc
+        )
+        blr_quote = service.get_market_quote_input_for_optimizer(
+            market_id="bengaluru_apmc", crop_id="tomato_firm_ripe", variety="Hybrid", now_utc=now_utc
+        )
+        assert kolar_quote.modal_price_inr_per_kg == pytest.approx(22.0)
+        assert blr_quote.modal_price_inr_per_kg == pytest.approx(26.0)
+    finally:
+        conn.close()
+
+
+def test_explainable_quality_card_and_human_review_diff() -> None:
+    payload = {
+        "assessment": {
+            "assessment_id": "assess-001",
+            "model_name": "gemini-3.8-flash",
+            "assessed_at": "2026-12-06T05:00:00Z",
+            "crop_match_status": "matched",
+            "validated_ripeness_stage": "ripe",
+            "uncertainty_flags": ["LOW_CONFIDENCE"],
+            "raw_assessment": {
+                "identified_crop_name": "Tomato",
+                "visual_quality_category": "moderate_visual_wear",
+                "maturity_indicator": "firm_ripe",
+                "defect_severity": "low",
+                "overall_confidence": 0.58,
+                "visible_observations": ["Uniform red-orange skin on top crate layer"],
+                "visible_defect_indicators": ["Minor surface scuffing on 2 fruits"],
+                "ai_inferences": ["Likely harvested within last 24 hours"],
+                "image_limitations": ["Lower crate layers occluded"],
+            },
+        },
+        "q_eff_proposal": {
+            "proposed_q_eff": 0.75,
+            "auto_apply_blocked": True,
+            "block_reasons": ["LOW_CONFIDENCE"],
+            "mapping_rationale": "Uncalibrated heuristic = 0.80 - 0.05 = 0.75",
+        },
+    }
+    card = build_explainable_quality_card(payload, low_confidence_threshold=0.65)
+    assert card.overall_confidence == pytest.approx(0.58)
+    assert "Low (< 65%)" in card.confidence_band
+    assert card.visible_observations == ("Uniform red-orange skin on top crate layer",)
+    assert card.ai_inferences == ("Likely harvested within last 24 hours",)
+    assert "never as a mathematical" in card.confidence_guardrail_note
+    assert "Not food-safety certification" in card.scope_disclaimer
+
+    batch_row = {
+        "human_review_status": "manually_overridden",
+        "human_reviewer_id": "rev-01",
+        "human_reviewed_at": "2026-12-06T05:10:00Z",
+        "human_review_notes": "Checked lower crate layer in person; firmness is higher.",
+        "human_override_used": 1,
+        "effective_quality_factor": 0.85,
+        "ai_defect_severity": "none",
+    }
+    diff = build_human_review_diff(batch_row, audit={"ai_assessment_payload": payload})
+    assert diff.ai_proposed_q_eff == pytest.approx(0.75)
+    assert diff.human_effective_q_eff == pytest.approx(0.85)
+    assert diff.q_eff_delta == pytest.approx(0.10)
+    assert diff.ai_defect_severity == "low"
+    assert diff.human_defect_severity == "none"
+    assert diff.human_override_used is True
+
+
+def test_dispatch_optimizer_ui_populates_variety_selector(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db_path = tmp_path / "stage2_ui.db"
+    _seed_two_markets_and_prices(db_path)
+
+    monkeypatch.setenv("HARVESTSHIELD_DB_PATH", str(db_path))
+    page_path = Path(__file__).resolve().parents[1] / "pages" / "5_Dispatch_Optimizer.py"
+    app = AppTest.from_file(str(page_path), default_timeout=60).run(timeout=60)
+
+    assert not app.exception
+    variety_box = next(
+        box for box in app.selectbox if "Crop variety filter" in box.label
+    )
+    assert "Hybrid" in variety_box.options
+    assert "Local" in variety_box.options
+    assert "Desi" in variety_box.options

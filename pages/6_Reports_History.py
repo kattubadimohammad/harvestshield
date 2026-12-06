@@ -6,6 +6,15 @@ import streamlit as st
 
 from harvestshield.config import AppConfig
 from harvestshield.db.schema import initialize_database
+from harvestshield.integrations.vision.repository import get_batch_vision_audit
+from harvestshield.ui.explainability import (
+    build_explainable_quality_card,
+    build_human_review_diff,
+)
+from harvestshield.ui.quality_card_view import (
+    render_explainable_quality_card,
+    render_human_review_diff,
+)
 
 st.title("Reports & History")
 st.write("Review saved batches, recommendation snapshots, and recorded outcomes.")
@@ -126,6 +135,37 @@ else:
         file_name="harvestshield_batch_history.csv",
         mime="text/csv",
     )
+
+    assessed_batches = batches[batches["AI assessment ID"].notna()]
+    if not assessed_batches.empty:
+        with st.expander("Inspect AI vs. Human Review Audit Trail"):
+            audit_labels = {
+                f"{row['Batch']} · {row['Crop']} · {str(row['Batch ID'])[:8]}": str(row["Batch ID"])
+                for _, row in assessed_batches.iterrows()
+            }
+            selected_audit_label = st.selectbox(
+                "Select assessed batch", list(audit_labels), key="history_audit_batch"
+            )
+            audit_conn = None
+            try:
+                audit_conn = initialize_database(config.db_path)
+                audit_record = get_batch_vision_audit(
+                    audit_conn, audit_labels[selected_audit_label]
+                )
+            finally:
+                if audit_conn is not None:
+                    audit_conn.close()
+            payload = audit_record.get("ai_assessment_payload", {})
+            render_human_review_diff(
+                build_human_review_diff(audit_record, audit=audit_record)
+            )
+            render_explainable_quality_card(
+                build_explainable_quality_card(
+                    payload if isinstance(payload, dict) else {},
+                    batch_row=audit_record,
+                    low_confidence_threshold=config.ai_low_confidence_threshold,
+                )
+            )
 
 st.divider()
 st.subheader("Dispatch recommendation history")

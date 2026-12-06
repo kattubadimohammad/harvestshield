@@ -16,6 +16,8 @@ from harvestshield.integrations.vision.exceptions import (
 from harvestshield.integrations.vision.gemini_client import GeminiVisionClient, VisionConfig
 from harvestshield.integrations.vision.image_intake import validate_and_sanitize_image
 from harvestshield.integrations.vision.q_eff_mapper import propose_uncalibrated_q_eff
+from harvestshield.ui.explainability import build_explainable_quality_card
+from harvestshield.ui.quality_card_view import render_explainable_quality_card
 from harvestshield.ui.vision import (
     list_batches_pending_vision,
     persist_vision_assessment_for_batch,
@@ -129,38 +131,14 @@ if st.button("Assess visible quality", type="primary", disabled=uploaded is None
                 save_conn.close()
 
         st.success("Image assessment saved. Human review is pending.")
-        st.subheader("Visible observations")
-        for item in assessment.raw_assessment.visible_observations:
-            st.write(f"• {item}")
-
-        st.subheader("Assessment summary")
-        left, right, third = st.columns(3)
-        left.metric("Crop identified", assessment.raw_assessment.identified_crop_name)
-        right.metric("Overall confidence", f"{assessment.raw_assessment.overall_confidence:.0%}")
-        third.metric("Defect severity", assessment.raw_assessment.defect_severity)
-
-        st.write(f"**Crop match:** {assessment.crop_match_status}")
-        st.write(f"**Maturity indicator:** {assessment.raw_assessment.maturity_indicator}")
-        st.write(f"**Validated maturity:** {assessment.validated_ripeness_stage}")
-        st.write(f"**Visual category:** {assessment.raw_assessment.visual_quality_category}")
-
-        if assessment.raw_assessment.visible_defect_indicators:
-            st.write("**Visible defect indicators**")
-            for item in assessment.raw_assessment.visible_defect_indicators:
-                st.write(f"• {item}")
-        if assessment.raw_assessment.image_limitations:
-            st.write("**Image limitations**")
-            for item in assessment.raw_assessment.image_limitations:
-                st.write(f"• {item}")
-        if assessment.uncertainty_flags:
-            st.warning("Uncertainty flags: " + ", ".join(assessment.uncertainty_flags))
-        if proposal.proposed_q_eff is None:
-            st.warning("No numeric quality-factor proposal was produced. Manual review is required.")
-        else:
-            st.info(
-                f"Uncalibrated quality-factor proposal: {proposal.proposed_q_eff:.2f}. "
-                "This is a heuristic only and has not been applied to the registered batch."
-            )
+        card = build_explainable_quality_card(
+            {
+                "assessment": assessment.model_dump(mode="json"),
+                "q_eff_proposal": proposal.model_dump(mode="json"),
+            },
+            low_confidence_threshold=config.ai_low_confidence_threshold,
+        )
+        render_explainable_quality_card(card)
         st.caption(
             f"Assessment ID: {assessment.assessment_id} · "
             f"Image SHA-256: {assessment.image_sha256[:16]}… · "

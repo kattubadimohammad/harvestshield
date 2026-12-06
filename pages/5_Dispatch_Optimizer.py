@@ -96,6 +96,72 @@ if not market_rows:
     st.error("Dispatch blocked: no verified target mandi is configured.")
     st.stop()
 
+obs_conn = None
+try:
+    obs_conn = initialize_database(config.db_path)
+    obs_service = MandiPriceService(
+        obs_conn,
+        fresh_ttl_hours=config.price_fresh_ttl_days * 24,
+        stale_ttl_hours=config.price_stale_ttl_days * 24,
+    )
+    stored_obs = obs_service.list_crop_market_observations(
+        crop_id=batch_row["crop_id"],
+        market_ids=[str(m["market_id"]) for m in market_rows],
+        now_utc=datetime.now(timezone.utc),
+    )
+finally:
+    if obs_conn is not None:
+        obs_conn.close()
+
+available_varieties = sorted(
+    {str(row["variety"]) for row in stored_obs if row.get("variety")}
+)
+auto_variety_label = "Auto (require single unambiguous variety on latest date)"
+variety_options = [auto_variety_label] + available_varieties
+selected_variety_option = st.selectbox(
+    "Crop variety filter for mandi price lookup",
+    variety_options,
+    key="dispatch_variety_filter",
+    help=(
+        "AGMARKNET often publishes multiple varieties on the same arrival date. "
+        "Select a specific variety or leave on Auto to block ambiguous multi-variety quotes."
+    ),
+)
+selected_variety = (
+    None if selected_variety_option == auto_variety_label else selected_variety_option
+)
+
+if stored_obs:
+    with st.expander("Observed mandi price provenance for this crop", expanded=False):
+        st.caption(
+            "Fresh/usable records are eligible for dispatch; stale records are historical only and excluded."
+        )
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "Market": row["market_name"],
+                        "Variety": row["variety"],
+                        "Grade": row["grade"],
+                        "Arrival date": row["arrival_date"],
+                        "Freshness": row["freshness_status"],
+                        "Status": "Historical (stale)" if row["is_historical"] else "Current / Usable",
+                        "Modal (Rs./Quintal)": row["modal_price_inr_per_quintal"],
+                        "Modal (INR/kg)": row["modal_price_inr_per_kg"],
+                        "Source": row["source_name"],
+                    }
+                    for row in stored_obs
+                ]
+            ),
+            width="stretch",
+            hide_index=True,
+        )
+else:
+    st.info(
+        "No stored AGMARKNET observations found for this crop yet. "
+        "Fetch prices on Market & Weather before running optimization."
+    )
+
 with st.form("dispatch_optimizer_form"):
     st.markdown("### Explicit operating-cost inputs")
     st.caption(
@@ -158,6 +224,7 @@ if submitted:
                 quote = price_service.get_market_quote_input_for_optimizer(
                     market_id=market_row["market_id"],
                     crop_id=batch_row["crop_id"],
+                    variety=selected_variety,
                     now_utc=now_utc,
                 )
                 market_candidates.append((dict(market_row), quote))
@@ -261,6 +328,7 @@ if submitted:
                 {
                     "Rank": option.rank_order,
                     "Market": option.target_market_name,
+                    "Price date": option.price_observed_at,
                     "Distance estimate (km)": round(option.est_road_distance_km, 2),
                     "Transit estimate (hours)": round(option.est_transit_hours, 2),
                     "Market price (INR/kg)": round(option.observed_base_price_inr_per_kg, 2),
@@ -272,6 +340,15 @@ if submitted:
                 for option in feasible
             ]
             st.dataframe(pd.DataFrame(display_rows), width="stretch", hide_index=True)
+            if len(feasible) >= 2:
+                st.markdown("#### Multi-market net return comparison (INR)")
+                chart_df = pd.DataFrame(
+                    {
+                        "Market": [o.target_market_name for o in feasible],
+                        "Estimated net return (INR)": [round(o.costs.net_return_inr, 2) for o in feasible],
+                    }
+                ).set_index("Market")
+                st.bar_chart(chart_df)
             for option in feasible:
                 with st.expander(f"Rank {option.rank_order}: {option.target_market_name} — audit and warnings"):
                     st.write(f"**Distance basis:** {option.distance_basis}")

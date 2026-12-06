@@ -5,6 +5,14 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
+from harvestshield.ui.explainability import (
+    build_explainable_quality_card,
+    build_human_review_diff,
+)
+from harvestshield.ui.quality_card_view import (
+    render_explainable_quality_card,
+    render_human_review_diff,
+)
 from harvestshield.ui.reviewer_auth import verify_reviewer_credentials
 
 import streamlit as st
@@ -90,32 +98,13 @@ assessment = payload.get("assessment", {}) if isinstance(payload, dict) else {}
 raw = assessment.get("raw_assessment", {}) if isinstance(assessment, dict) else {}
 proposal = payload.get("q_eff_proposal", {}) if isinstance(payload, dict) else {}
 
-left, middle, right = st.columns(3)
-left.metric("AI proposed Q factor", "Not available" if batch["ai_quality_factor"] is None else f"{batch['ai_quality_factor']:.2f}")
-middle.metric("AI confidence", "Not available" if batch["ai_confidence"] is None else f"{batch['ai_confidence']:.0%}")
-right.metric("AI defect severity", str(batch["ai_defect_severity"] or "unknown"))
-
-st.write(f"**Identified crop:** {batch['crop_id']} / {batch['batch_label']}")
-st.write(f"**Crop match:** {assessment.get('crop_match_status', 'not recorded')}")
-st.write(f"**Maturity validation:** {assessment.get('maturity_validation_status', 'not recorded')}")
-st.write(f"**Visual category:** {raw.get('visual_quality_category', 'not recorded')}")
-
-st.markdown("**Visible observations**")
-for item in raw.get("visible_observations", []):
-    st.write(f"• {item}")
-if raw.get("visible_defect_indicators"):
-    st.markdown("**Visible defect indicators**")
-    for item in raw["visible_defect_indicators"]:
-        st.write(f"• {item}")
-if raw.get("image_limitations"):
-    st.markdown("**Image limitations**")
-    for item in raw["image_limitations"]:
-        st.write(f"• {item}")
-flags = assessment.get("uncertainty_flags", [])
-if flags:
-    st.warning("Uncertainty flags: " + ", ".join(flags))
-if proposal.get("block_reasons"):
-    st.warning("AI review blocks: " + ", ".join(proposal["block_reasons"]))
+card = build_explainable_quality_card(
+    payload if isinstance(payload, dict) else {},
+    batch_row=batch,
+    low_confidence_threshold=config.ai_low_confidence_threshold,
+)
+render_explainable_quality_card(card)
+render_human_review_diff(build_human_review_diff(batch, audit=audit))
 
 can_accept = (
     batch["ai_quality_factor"] is not None

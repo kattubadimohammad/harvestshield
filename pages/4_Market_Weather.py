@@ -16,6 +16,7 @@ from harvestshield.integrations.market_prices import AgmarknetV2Client, MandiPri
 from harvestshield.integrations.market_prices.exceptions import MarketPriceError
 from harvestshield.integrations.market_prices.market_registry import (
     verify_and_configure_kolar_market,
+    verify_and_register_market,
 )
 from harvestshield.integrations.weather import (
     OpenMeteoClient,
@@ -170,7 +171,7 @@ else:
             "Location accuracy: approximate Kolar market-area reference point; "
             "do not interpret optimizer distance as surveyed gate-to-gate distance."
         )
-    if st.button("Fetch last-week mandi prices", width="stretch"):
+    if st.button("Fetch last-week mandi prices (selected market)", width="stretch"):
         price_conn = None
         try:
             price_conn = initialize_database(config.db_path)
@@ -213,6 +214,176 @@ else:
         finally:
             if price_conn is not None:
                 price_conn.close()
+
+    if len(markets) > 1 and st.button("Fetch last-week prices for ALL verified markets", width="stretch"):
+        all_conn = None
+        try:
+            all_conn = initialize_database(config.db_path)
+            service = MandiPriceService(
+                all_conn,
+                agmarknet_v2_client=AgmarknetV2Client(),
+                fresh_ttl_hours=config.price_fresh_ttl_days * 24,
+                stale_ttl_hours=config.price_stale_ttl_days * 24,
+            )
+            total_saved = 0
+            for m_row in markets:
+                try:
+                    fetched = service.fetch_and_store_agmarknet_v2_prices(
+                        crop_id=batch["crop_id"],
+                        market_id=m_row["market_id"],
+                    )
+                    total_saved += len(fetched)
+                    st.write(f"• {m_row['market_name']}: {len(fetched)} observation(s) saved.")
+                except MarketPriceError as exc:
+                    st.warning(f"• {m_row['market_name']}: unavailable ({exc})")
+            if total_saved:
+                st.success(f"Saved {total_saved} total observation(s) across verified markets.")
+        except Exception:
+            st.error("Multi-market price fetch could not be completed.")
+        finally:
+            if all_conn is not None:
+                all_conn.close()
+
+    # Stored multi-market comparison for the selected crop
+    obs_conn = None
+    try:
+        obs_conn = initialize_database(config.db_path)
+        obs_service = MandiPriceService(
+            obs_conn,
+            fresh_ttl_hours=config.price_fresh_ttl_days * 24,
+            stale_ttl_hours=config.price_stale_ttl_days * 24,
+        )
+        stored_obs = obs_service.list_crop_market_observations(
+            crop_id=batch["crop_id"],
+            now_utc=datetime.now(timezone.utc),
+        )
+    finally:
+        if obs_conn is not None:
+            obs_conn.close()
+
+    if stored_obs:
+        st.markdown("#### Stored multi-market price comparison")
+        st.caption(
+            "Latest persisted AGMARKNET observation per verified market and variety. "
+            "Fresh/usable records are eligible for dispatch; stale records are historical only."
+        )
+        comp_df = pd.DataFrame(
+            [
+                {
+                    "Market": row["market_name"],
+                    "District / State": f"{row['district']}, {row['state']}",
+                    "Variety": row["variety"],
+                    "Grade": row["grade"],
+                    "Arrival date": row["arrival_date"],
+                    "Freshness": row["freshness_status"],
+                    "Price status": "Historical (stale)" if row["is_historical"] else "Current / Usable",
+                    "Modal (Rs./Quintal)": row["modal_price_inr_per_quintal"],
+                    "Modal (INR/kg)": row["modal_price_inr_per_kg"],
+                    "Source": row["source_name"],
+                }
+                for row in stored_obs
+            ]
+        )
+        st.dataframe(comp_df, width="stretch", hide_index=True)
+
+with st.expander("Verify & add another AGMARKNET market"):
+    st.caption(
+        "Every market must match the live AGMARKNET 2.0 catalogue exactly. "
+        "Coordinates are never invented—enter verified market-area coordinates."
+    )
+    if st.button("Load live AGMARKNET market catalogue"):
+        try:
+            catalogue = AgmarknetV2Client().fetch_filter_catalogue()
+            st.session_state["agmarknet_catalogue"] = catalogue
+            st.success(
+                f"Loaded {len(catalogue.get('market_data', []))} markets across "
+                f"{len(catalogue.get('state_data', []))} states."
+            )
+        except MarketPriceError as exc:
+            st.warning(f"AGMARKNET catalogue unavailable: {exc}")
+
+    catalogue = st.session_state.get("agmarknet_catalogue")
+    default_state = "Karnataka"
+    default_market = ""
+    default_district = ""
+    if isinstance(catalogue, dict):
+        states = sorted(
+            {str(r.get("state_name", "")).strip() for r in catalogue.get("state_data", []) if r.get("state_name")}
+        )
+        if states:
+            default_state = st.selectbox(
+                "AGMARKNET State",
+                states,
+                index=states.index("Karnataka") if "Karnataka" in states else 0,
+                key="add_mkt_state_select",
+            )
+            state_row = next(
+                (r for r in catalogue.get("state_data", []) if str(r.get("state_name", "")).strip() == default_state),
+                None,
+            )
+            state_id = str(state_row.get("state_id")) if state_row else None
+            mkt_rows = [
+                r for r in catalogue.get("market_data", [])
+                if str(r.get("state_id")) == state_id
+                and str(r.get("mkt_name", "")).casefold() != "all markets"
+            ]
+            mkt_names = sorted({str(r.get("mkt_name", "")).strip() for r in mkt_rows if r.get("mkt_name")})
+            if mkt_names:
+                default_market = st.selectbox("AGMARKNET Market", mkt_names, key="add_mkt_name_select")
+                chosen_mkt = next((r for r in mkt_rows if str(r.get("mkt_name", "")).strip() == default_market), None)
+                if chosen_mkt:
+                    dist_row = next(
+                        (d for d in catalogue.get("district_data", []) if str(d.get("id")) == str(chosen_mkt.get("district_id"))),
+                        None,
+                    )
+                    if dist_row:
+                        default_district = str(dist_row.get("district_name") or "").strip()
+
+    with st.form("add_verified_market_form"):
+        m_state = st.text_input("State (exact AGMARKNET name)", value=default_state)
+        m_name = st.text_input("Market name (exact AGMARKNET name)", value=default_market)
+        m_district = st.text_input("District", value=default_district)
+        m_id = st.text_input(
+            "Local market ID slug",
+            value=default_market.lower().replace(" ", "_").replace("(", "").replace(")", "") if default_market else "",
+            placeholder="e.g. bengaluru_apmc",
+        )
+        c_lat, c_lon = st.columns(2)
+        m_lat = c_lat.number_input("Verified latitude", min_value=-90.0, max_value=90.0, value=12.9716, format="%.6f")
+        m_lon = c_lon.number_input("Verified longitude", min_value=-180.0, max_value=180.0, value=77.5946, format="%.6f")
+        c_comm, c_cess = st.columns(2)
+        m_comm = c_comm.number_input("Commission (%)", min_value=0.0, max_value=100.0, value=0.0, step=0.5)
+        m_cess = c_cess.number_input("Cess (%)", min_value=0.0, max_value=100.0, value=0.0, step=0.5)
+        add_submitted = st.form_submit_button("Verify & save market")
+
+    if add_submitted:
+        add_conn = None
+        try:
+            add_conn = initialize_database(config.db_path)
+            res = verify_and_register_market(
+                add_conn,
+                AgmarknetV2Client(),
+                market_id=m_id,
+                market_name=m_name,
+                state_name=m_state,
+                district_name=m_district,
+                latitude=float(m_lat),
+                longitude=float(m_lon),
+                default_commission_pct=float(m_comm),
+                default_cess_pct=float(m_cess),
+            )
+            st.success(
+                f"{res.market_name} verified in live AGMARKNET catalogue "
+                f"(ID {res.agmarknet_market_id}) and saved."
+            )
+            st.rerun()
+        except (MarketPriceError, ValueError) as exc:
+            st.error(f"Market verification failed: {exc}")
+        except Exception:
+            st.error("Market could not be saved. No unverified market was added.")
+        finally:
+            if add_conn is not None:
+                add_conn.close()
 
 st.caption(
     "These observations provide decision context only. The dispatch optimizer must still "
