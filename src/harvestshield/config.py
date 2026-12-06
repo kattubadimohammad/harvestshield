@@ -47,6 +47,8 @@ class AppConfig:
     ai_low_confidence_threshold: float = 0.65
     uncalibrated_tier2_multiplier: float = 0.90
     uncalibrated_tier3_multiplier: float = 0.70
+    gemini_model_name: str = "gemini-3.8-flash"
+    gemini_fallback_models: tuple[str, ...] = ("gemini-3.6-flash", "gemini-3.5-flash-lite")
     gemini_api_key: str | None = field(default=None, repr=False)
     data_gov_in_api_key: str | None = field(default=None, repr=False)
 
@@ -60,6 +62,18 @@ class AppConfig:
 
         gemini_key = os.environ.get("GEMINI_API_KEY", "").strip() or None
         data_gov_key = os.environ.get("DATA_GOV_IN_API_KEY", "").strip() or None
+        gemini_model = os.environ.get("HARVESTSHIELD_GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+        raw_fallbacks = os.environ.get("HARVESTSHIELD_GEMINI_FALLBACK_MODELS")
+        if raw_fallbacks is None:
+            gemini_fallbacks: tuple[str, ...] = ("gemini-3.6-flash", "gemini-3.5-flash-lite")
+        else:
+            gemini_fallbacks = tuple(
+                dict.fromkeys(
+                    item.strip()
+                    for item in raw_fallbacks.split(",")
+                    if item.strip() and item.strip() != gemini_model
+                )
+            )
 
         return cls(
             env=os.environ.get("HARVESTSHIELD_ENV", "development").strip() or "development",
@@ -91,6 +105,8 @@ class AppConfig:
             ai_low_confidence_threshold=_parse_float_env(
                 "HARVESTSHIELD_AI_LOW_CONFIDENCE_THRESHOLD", 0.65, min_value=0.0
             ),
+            gemini_model_name=gemini_model,
+            gemini_fallback_models=gemini_fallbacks,
             gemini_api_key=gemini_key,
             data_gov_in_api_key=data_gov_key,
         )
@@ -104,6 +120,8 @@ class AppConfig:
             "default_road_tortuosity_factor": self.default_road_tortuosity_factor,
             "default_avg_speed_kmh": self.default_avg_speed_kmh,
             "ai_low_confidence_threshold": self.ai_low_confidence_threshold,
+            "gemini_model_name": self.gemini_model_name,
+            "gemini_fallback_models": self.gemini_fallback_models,
             "gemini_api_key_configured": self.gemini_api_key is not None,
             "data_gov_in_api_key_configured": self.data_gov_in_api_key is not None,
         }

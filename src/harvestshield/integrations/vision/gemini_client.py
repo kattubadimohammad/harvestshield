@@ -48,6 +48,7 @@ class VisionConfig:
 
     api_key: str | None = field(default=None, repr=False)
     model_name: str = "gemini-3.8-flash"
+    fallback_models: tuple[str, ...] = ("gemini-3.6-flash", "gemini-3.5-flash-lite")
     timeout_seconds: float = 60.0
     max_retries: int = 2
     backoff_seconds: float = 2.0
@@ -198,7 +199,9 @@ class GeminiVisionClient:
                     # Try stable alternatives once each; never persist unless one returns
                     # a valid response that passes the normal schema and crop validation.
                     if self._backend_caller is None:
-                        for fallback_model in ("gemini-3.6-flash", "gemini-3.5-flash-lite"):
+                        for fallback_model in self.config.fallback_models:
+                            if not fallback_model or fallback_model == self.config.model_name:
+                                continue
                             try:
                                 raw_text, model_version = self._call_google_genai_sdk(
                                     model_name=fallback_model,

@@ -103,6 +103,8 @@ if st.button("Assess visible quality", type="primary", disabled=uploaded is None
         client = GeminiVisionClient(
             VisionConfig(
                 api_key=api_key,
+                model_name=config.gemini_model_name,
+                fallback_models=config.gemini_fallback_models,
                 low_confidence_threshold=config.ai_low_confidence_threshold,
             )
         )

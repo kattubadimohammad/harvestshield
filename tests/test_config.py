@@ -35,3 +35,19 @@ def test_config_rejects_invalid_numeric_env(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("HARVESTSHIELD_AVG_SPEED_KMH", "0")
     with pytest.raises(ValueError, match="HARVESTSHIELD_AVG_SPEED_KMH"):
         AppConfig.from_env()
+
+
+def test_config_gemini_model_and_fallbacks_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HARVESTSHIELD_GEMINI_MODEL", "gemini-3.6-flash")
+    monkeypatch.setenv(
+        "HARVESTSHIELD_GEMINI_FALLBACK_MODELS",
+        "gemini-3.6-flash, gemini-3.5-flash-lite, gemini-3.8-flash, gemini-3.5-flash-lite",
+    )
+
+    cfg = AppConfig.from_env()
+
+    assert cfg.gemini_model_name == "gemini-3.6-flash"
+    assert cfg.gemini_fallback_models == ("gemini-3.5-flash-lite", "gemini-3.8-flash")
+    summary = cfg.to_safe_summary()
+    assert summary["gemini_model_name"] == "gemini-3.6-flash"
+    assert summary["gemini_fallback_models"] == ("gemini-3.5-flash-lite", "gemini-3.8-flash")

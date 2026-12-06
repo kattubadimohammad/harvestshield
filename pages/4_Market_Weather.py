@@ -55,6 +55,9 @@ except Exception:
     st.error("Market and weather records could not be loaded. Please refresh and try again.")
     batches = []
     markets = []
+finally:
+    if conn is not None:
+        conn.close()
 
 if not batches:
     st.info("Register a harvest batch first to retrieve weather for its recorded origin.")
@@ -74,9 +77,11 @@ st.write(
 )
 st.write("Fetch an hourly temperature and relative-humidity forecast for this origin.")
 if st.button("Fetch origin weather", type="primary", width="stretch"):
+    weather_conn = None
     try:
+        weather_conn = initialize_database(config.db_path)
         result, warnings = get_weather_for_origin(
-            conn=conn,
+            conn=weather_conn,
             client=OpenMeteoClient(),
             latitude=float(batch["origin_lat"]),
             longitude=float(batch["origin_lon"]),
@@ -110,6 +115,9 @@ if st.button("Fetch origin weather", type="primary", width="stretch"):
         st.warning(f"Weather is unavailable: {exc}")
     except Exception:
         st.error("Weather could not be retrieved. No weather values have been assumed.")
+    finally:
+        if weather_conn is not None:
+            weather_conn.close()
 
 st.divider()
 st.markdown("### Mandi price observations")
@@ -124,9 +132,11 @@ if not markets:
         "Kolar market-area reference used for distance estimates, not a surveyed gate coordinate."
     )
     if st.button("Verify and configure Kolar APMC", type="primary"):
+        market_conn = None
         try:
+            market_conn = initialize_database(config.db_path)
             configured = verify_and_configure_kolar_market(
-                conn, AgmarknetV2Client()
+                market_conn, AgmarknetV2Client()
             )
             st.success(
                 f"{configured.market_name} verified in the live AGMARKNET catalogue "
@@ -141,6 +151,9 @@ if not markets:
             st.error(
                 "Kolar APMC could not be configured. No unverified market was saved."
             )
+        finally:
+            if market_conn is not None:
+                market_conn.close()
 else:
     market_labels = {
         f"{row['market_name']} · {row['district']}, {row['state']}": row
@@ -158,9 +171,11 @@ else:
             "do not interpret optimizer distance as surveyed gate-to-gate distance."
         )
     if st.button("Fetch last-week mandi prices", width="stretch"):
+        price_conn = None
         try:
+            price_conn = initialize_database(config.db_path)
             service = MandiPriceService(
-                conn,
+                price_conn,
                 agmarknet_v2_client=AgmarknetV2Client(),
                 fresh_ttl_hours=config.price_fresh_ttl_days * 24,
                 stale_ttl_hours=config.price_stale_ttl_days * 24,
@@ -195,10 +210,11 @@ else:
             st.warning(f"Mandi prices are unavailable: {exc}")
         except Exception:
             st.error("Mandi prices could not be retrieved. No price has been assumed.")
+        finally:
+            if price_conn is not None:
+                price_conn.close()
 
 st.caption(
     "These observations provide decision context only. The dispatch optimizer must still "
     "validate source freshness, market verification, quality review and all required safety gates."
 )
-if conn is not None:
-    conn.close()

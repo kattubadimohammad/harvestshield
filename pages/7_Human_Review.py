@@ -134,8 +134,9 @@ if st.button("Verify reviewer credentials"):
     else:
         st.error("Reviewer credentials are invalid or reviewer access is not configured.")
 
+decision_label = st.selectbox("Review decision", choices, key="human_review_decision")
+
 with st.form("human_review_form"):
-    decision_label = st.selectbox("Review decision", choices)
     if decision_label == "Accept AI proposal unchanged":
         proposed = float(batch["ai_quality_factor"])
         defect_default = raw.get("defect_severity", batch["ai_defect_severity"] or "unknown")
