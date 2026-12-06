@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import streamlit as st
 
 from harvestshield.config import AppConfig
@@ -78,15 +80,20 @@ m2.metric("Human-approved batches", stats["approved"])
 m3.metric("Verified mandis", stats["markets"])
 m4.metric("Saved dispatch runs", stats["runs"])
 
-gemini_configured = bool(config.gemini_api_key)
+gemini_configured = bool(getattr(config, "gemini_api_key", None))
 if not gemini_configured:
     try:
         gemini_configured = bool(str(st.secrets.get("GEMINI_API_KEY", "")).strip())
     except Exception:
         gemini_configured = False
 
+gemini_model = getattr(config, "gemini_model_name", None)
+if not gemini_model:
+    gemini_model = os.environ.get("HARVESTSHIELD_GEMINI_MODEL", "").strip() or None
+model_label = f"`{gemini_model}`" if gemini_model else "`default / unavailable`"
+
 st.caption(
-    f"Vision model: `{config.gemini_model_name}` · "
+    f"Vision model: {model_label} · "
     f"Gemini key configured: `{'Yes' if gemini_configured else 'No'}` · "
     "Public page load does not invoke external APIs."
 )

@@ -89,3 +89,22 @@ def test_human_review_page_updates_form_fields_on_decision_change(
     assert any(
         "Override reason (required)" in widget.label for widget in app.text_area
     )
+
+
+def test_overview_page_survives_config_without_gemini_model_name(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from types import SimpleNamespace
+    import harvestshield.config as config_mod
+
+    db_path = tmp_path / "overview_resilience.db"
+    legacy_cfg = SimpleNamespace(db_path=db_path)
+    monkeypatch.setattr(config_mod.AppConfig, "from_env", classmethod(lambda cls: legacy_cfg))
+    monkeypatch.delenv("HARVESTSHIELD_GEMINI_MODEL", raising=False)
+
+    page_path = Path(__file__).resolve().parents[1] / "pages" / "1_Overview.py"
+    app = AppTest.from_file(str(page_path), default_timeout=30).run(timeout=30)
+
+    assert not app.exception
+    assert any("Overview" in title.value for title in app.title)
+    assert any("default / unavailable" in cap.value for cap in app.caption)

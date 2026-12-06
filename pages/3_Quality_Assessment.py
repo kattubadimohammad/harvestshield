@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import streamlit as st
 
 from harvestshield.config import AppConfig
@@ -104,12 +106,23 @@ if st.button("Assess visible quality", type="primary", disabled=uploaded is None
             if assessment_conn is not None:
                 assessment_conn.close()
 
+        default_vision_cfg = VisionConfig()
+        resolved_model = (
+            getattr(config, "gemini_model_name", None)
+            or os.environ.get("HARVESTSHIELD_GEMINI_MODEL", "").strip()
+            or default_vision_cfg.model_name
+        )
+        resolved_fallbacks = getattr(config, "gemini_fallback_models", None)
+        if resolved_fallbacks is None:
+            resolved_fallbacks = default_vision_cfg.fallback_models
         client = GeminiVisionClient(
             VisionConfig(
                 api_key=api_key,
-                model_name=config.gemini_model_name,
-                fallback_models=config.gemini_fallback_models,
-                low_confidence_threshold=config.ai_low_confidence_threshold,
+                model_name=resolved_model,
+                fallback_models=resolved_fallbacks,
+                low_confidence_threshold=getattr(
+                    config, "ai_low_confidence_threshold", default_vision_cfg.low_confidence_threshold
+                ),
             )
         )
         assessment = client.assess_produce_image(

@@ -51,3 +51,14 @@ def test_config_gemini_model_and_fallbacks_from_env(monkeypatch: pytest.MonkeyPa
     summary = cfg.to_safe_summary()
     assert summary["gemini_model_name"] == "gemini-3.6-flash"
     assert summary["gemini_fallback_models"] == ("gemini-3.5-flash-lite", "gemini-3.8-flash")
+
+
+def test_config_default_gemini_attributes_present(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HARVESTSHIELD_GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("HARVESTSHIELD_GEMINI_FALLBACK_MODELS", raising=False)
+
+    cfg = AppConfig.from_env()
+
+    assert cfg.gemini_model_name == "gemini-3.8-flash"
+    assert cfg.gemini_fallback_models == ("gemini-3.6-flash", "gemini-3.5-flash-lite")
+    assert cfg.to_safe_summary()["gemini_model_name"] == "gemini-3.8-flash"
