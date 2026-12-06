@@ -6,9 +6,12 @@ import os
 
 import streamlit as st
 
-from harvestshield.config import AppConfig
-from harvestshield.db.schema import initialize_database
 from harvestshield.domain.crop_registry import CropRegistry
+from harvestshield.ui.db_session import (
+    format_backend_label,
+    load_ui_config,
+    ui_db_session,
+)
 
 st.title("Overview")
 st.write(
@@ -43,35 +46,31 @@ with col_b:
         "chilling/freezing thresholds, humidity, and ethylene compatibility before recommending cold storage."
     )
 
-config = AppConfig.from_env()
+config = load_ui_config()
 stats = {
     "batches": 0,
     "approved": 0,
     "markets": 0,
     "runs": 0,
 }
-conn = None
 try:
-    conn = initialize_database(config.db_path)
-    CropRegistry.seed_defaults(conn)
-    stats["batches"] = int(conn.execute("SELECT COUNT(*) FROM harvest_batches").fetchone()[0])
-    stats["approved"] = int(
-        conn.execute(
-            "SELECT COUNT(*) FROM harvest_batches "
-            "WHERE human_review_status IN ('accepted_unmodified', 'manually_overridden')"
-        ).fetchone()[0]
-    )
-    stats["markets"] = int(
-        conn.execute("SELECT COUNT(*) FROM market_locations WHERE is_verified = 1").fetchone()[0]
-    )
-    stats["runs"] = int(
-        conn.execute("SELECT COUNT(DISTINCT run_id) FROM dispatch_recommendations").fetchone()[0]
-    )
+    with ui_db_session(config) as conn:
+        CropRegistry.seed_defaults(conn)
+        stats["batches"] = int(conn.execute("SELECT COUNT(*) AS cnt FROM harvest_batches").fetchone()["cnt"])
+        stats["approved"] = int(
+            conn.execute(
+                "SELECT COUNT(*) AS cnt FROM harvest_batches "
+                "WHERE human_review_status IN ('accepted_unmodified', 'manually_overridden')"
+            ).fetchone()["cnt"]
+        )
+        stats["markets"] = int(
+            conn.execute("SELECT COUNT(*) AS cnt FROM market_locations WHERE is_verified = 1").fetchone()["cnt"]
+        )
+        stats["runs"] = int(
+            conn.execute("SELECT COUNT(DISTINCT run_id) AS cnt FROM dispatch_recommendations").fetchone()["cnt"]
+        )
 except Exception:
     pass
-finally:
-    if conn is not None:
-        conn.close()
 
 st.markdown("### 3. Live Workspace Readiness")
 m1, m2, m3, m4 = st.columns(4)
@@ -93,6 +92,7 @@ if not gemini_model:
 model_label = f"`{gemini_model}`" if gemini_model else "`default / unavailable`"
 
 st.caption(
+    f"Database: `{format_backend_label(config)}` · "
     f"Vision model: {model_label} · "
     f"Gemini key configured: `{'Yes' if gemini_configured else 'No'}` · "
     "Public page load does not invoke external APIs."

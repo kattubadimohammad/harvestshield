@@ -6,8 +6,6 @@ from datetime import datetime, timezone
 import pandas as pd
 import streamlit as st
 
-from harvestshield.config import AppConfig
-from harvestshield.db.schema import initialize_database
 from harvestshield.domain.crop_registry import CropRegistry
 from harvestshield.domain.threshold_safety import HumanThresholdException
 from harvestshield.engine import (
@@ -22,6 +20,7 @@ from harvestshield.integrations.weather import (
     OpenMeteoClient, WeatherError, build_transit_weather_segments,
     get_weather_for_origin,
 )
+from harvestshield.ui.db_session import load_ui_config, ui_db_session
 from harvestshield.ui.workflow_stepper import render_workflow_stepper
 
 st.title("Dispatch Optimizer")
@@ -32,10 +31,8 @@ st.warning(
     "They are not guaranteed prices, returns, or food-safety outcomes."
 )
 
-config = AppConfig.from_env()
-conn = None
-try:
-    conn = initialize_database(config.db_path)
+config = load_ui_config()
+with ui_db_session(config) as conn:
     batch_rows = conn.execute(
         """
         SELECT batch_id, batch_label, crop_id, initial_weight_kg,
@@ -66,9 +63,6 @@ try:
         ORDER BY state, district, facility_name
         """
     ).fetchall()
-finally:
-    if conn is not None:
-        conn.close()
 
 if not batch_rows:
     st.info("Register a harvest batch before running dispatch optimization.")
@@ -112,9 +106,7 @@ if not market_rows:
     st.error("Dispatch blocked: no verified target mandi is configured.")
     st.stop()
 
-obs_conn = None
-try:
-    obs_conn = initialize_database(config.db_path)
+with ui_db_session(config) as obs_conn:
     obs_service = MandiPriceService(
         obs_conn,
         fresh_ttl_hours=config.price_fresh_ttl_days * 24,
@@ -125,9 +117,6 @@ try:
         market_ids=[str(m["market_id"]) for m in market_rows],
         now_utc=datetime.now(timezone.utc),
     )
-finally:
-    if obs_conn is not None:
-        obs_conn.close()
 
 available_varieties = sorted(
     {str(row["variety"]) for row in stored_obs if row.get("variety")}
@@ -295,7 +284,6 @@ def required_cost(raw: str, label: str) -> float:
 
 
 if submitted:
-    action_conn = None
     try:
         cost_config = CostConfigInput(
             pack_cost_per_kg=required_cost(pack_cost, "packaging cost"),
@@ -309,149 +297,149 @@ if submitted:
             avg_speed_kmh=config.default_avg_speed_kmh,
             transit_buffer_hours=config.default_transit_buffer_hours,
         )
-        action_conn = initialize_database(config.db_path)
-        now_utc = datetime.now(timezone.utc)
-        crop_entry = CropRegistry.get_active_entry(action_conn, batch_row["crop_id"])
-        # Reuse the authoritative persisted-batch eligibility adapter; do not
-        # reconstruct trusted quality fields independently in the page.
-        batch_input = build_batch_input_from_stored_batch(
-            action_conn, str(batch_row["batch_id"])
-        )
-
-        price_service = MandiPriceService(
-            action_conn,
-            fresh_ttl_hours=config.price_fresh_ttl_days * 24,
-            stale_ttl_hours=config.price_stale_ttl_days * 24,
-        )
-        market_candidates = []
-        excluded_markets = []
-        for market_row in market_rows:
-            try:
-                quote = price_service.get_market_quote_input_for_optimizer(
-                    market_id=market_row["market_id"],
-                    crop_id=batch_row["crop_id"],
-                    variety=selected_variety,
-                    now_utc=now_utc,
-                )
-                market_candidates.append((dict(market_row), quote))
-            except MarketPriceError as exc:
-                excluded_markets.append(f"{market_row['market_name']}: {exc}")
-
-        if not market_candidates:
-            raise ValueError(
-                "No verified market has a usable, non-stale observed price for this crop. "
-                "Fetch current AGMARKNET observations on Market & Weather, then retry."
+        with ui_db_session(config) as action_conn:
+            now_utc = datetime.now(timezone.utc)
+            crop_entry = CropRegistry.get_active_entry(action_conn, batch_row["crop_id"])
+            # Reuse the authoritative persisted-batch eligibility adapter; do not
+            # reconstruct trusted quality fields independently in the page.
+            batch_input = build_batch_input_from_stored_batch(
+                action_conn, str(batch_row["batch_id"])
             )
 
-        estimated_transits = []
-        for market_row, _quote in market_candidates:
-            distance = estimate_road_distance_km(
-                lat1=batch_input.origin_lat,
-                lon1=batch_input.origin_lon,
-                lat2=float(market_row["latitude"]),
-                lon2=float(market_row["longitude"]),
-                road_tortuosity_factor=cost_config.road_tortuosity_factor,
+            price_service = MandiPriceService(
+                action_conn,
+                fresh_ttl_hours=config.price_fresh_ttl_days * 24,
+                stale_ttl_hours=config.price_stale_ttl_days * 24,
             )
-            estimated_transits.append(
-                estimate_transit_hours(
-                    est_road_distance_km=distance,
-                    avg_speed_kmh=cost_config.avg_speed_kmh,
-                    transit_buffer_hours=cost_config.transit_buffer_hours,
-                )
-            )
-
-        weather_result, weather_warnings = get_weather_for_origin(
-            conn=action_conn,
-            client=OpenMeteoClient(),
-            latitude=batch_input.origin_lat,
-            longitude=batch_input.origin_lon,
-            now_utc=now_utc,
-            batch_id=batch_input.batch_id,
-            fresh_ttl_hours=config.weather_fresh_ttl_hours,
-            stale_ttl_hours=config.weather_stale_ttl_hours,
-            required_start_utc=now_utc,
-            required_duration_hours=max(estimated_transits),
-            allow_nulls_outside_window=True,
-        )
-        if weather_result.freshness_status == "cached_stale":
-            raise ValueError(
-                "Dispatch blocked: only stale cached origin weather is available. "
-                "Refresh origin weather on Market & Weather and retry."
-            )
-
-        candidates = []
-        for (_market_row, quote), transit_hours in zip(market_candidates, estimated_transits):
-            weather_bundle = build_transit_weather_segments(
-                fetch_result=weather_result,
-                transit_start_utc=now_utc,
-                transit_hours=transit_hours,
-                extra_warnings=weather_warnings,
-            )
-            candidates.append(
-                DispatchCandidateInput(
-                    strategy_type="direct_dispatch",
-                    market=quote,
-                    ambient_segments=list(weather_bundle.segments),
-                    weather_audit=weather_bundle.audit_snapshot,
-                )
-            )
-            if include_verified_hubs and cold_hub_rows:
-                for hub_row in cold_hub_rows:
-                    hub_input = ColdHubInput(
-                        facility_id=str(hub_row["facility_id"]),
-                        facility_name=str(hub_row["facility_name"]),
-                        latitude=float(hub_row["latitude"]),
-                        longitude=float(hub_row["longitude"]),
-                        chamber_temp_c=float(hub_row["chamber_temp_c"]),
-                        chamber_rh_pct=float(hub_row["chamber_rh_pct"]),
-                        available_capacity_kg=float(hub_row["available_capacity_kg"]),
-                        operational_status=str(hub_row["operational_status"]),
-                        ethylene_zone=str(hub_row["ethylene_zone"]),
-                        daily_fee_inr_per_kg=float(hub_row["daily_fee_inr_per_kg"]),
-                        handling_fee_inr_per_kg=float(hub_row["handling_fee_inr_per_kg"]),
-                        is_verified=bool(hub_row["is_verified"]),
-                        verification_source=hub_row["verification_source"],
-                        verified_at=hub_row["verified_at"],
-                        capacity_confirmed_at=hub_row["capacity_confirmed_at"],
-                        capacity_ttl_hours=int(hub_row["capacity_ttl_hours"]),
+            market_candidates = []
+            excluded_markets = []
+            for market_row in market_rows:
+                try:
+                    quote = price_service.get_market_quote_input_for_optimizer(
+                        market_id=market_row["market_id"],
+                        crop_id=batch_row["crop_id"],
+                        variety=selected_variety,
+                        now_utc=now_utc,
                     )
-                    candidates.append(
-                        DispatchCandidateInput(
-                            strategy_type="precool_and_hold_dispatch",
-                            market=quote,
-                            cold_hub=hub_input,
-                            hold_hours=float(verified_hold_hours),
-                            ambient_segments=list(weather_bundle.segments),
-                            weather_audit=weather_bundle.audit_snapshot,
-                            human_threshold_exception=(
-                                HumanThresholdException(
-                                    reviewer_id="operator-ui",
-                                    decision="authorize_exception",
-                                    reason="Operator-authorized Gate 4 exception for verified cold-hub evaluation.",
-                                    authorized_at=now_utc.isoformat(),
-                                )
-                                if authorize_threshold_exception
-                                else None
-                            ),
+                    market_candidates.append((dict(market_row), quote))
+                except MarketPriceError as exc:
+                    excluded_markets.append(f"{market_row['market_name']}: {exc}")
+
+            if not market_candidates:
+                raise ValueError(
+                    "No verified market has a usable, non-stale observed price for this crop. "
+                    "Fetch current AGMARKNET observations on Market & Weather, then retry."
+                )
+
+            estimated_transits = []
+            for market_row, _quote in market_candidates:
+                distance = estimate_road_distance_km(
+                    lat1=batch_input.origin_lat,
+                    lon1=batch_input.origin_lon,
+                    lat2=float(market_row["latitude"]),
+                    lon2=float(market_row["longitude"]),
+                    road_tortuosity_factor=cost_config.road_tortuosity_factor,
+                )
+                estimated_transits.append(
+                    estimate_transit_hours(
+                        est_road_distance_km=distance,
+                        avg_speed_kmh=cost_config.avg_speed_kmh,
+                        transit_buffer_hours=cost_config.transit_buffer_hours,
+                    )
+                )
+
+            weather_result, weather_warnings = get_weather_for_origin(
+                conn=action_conn,
+                client=OpenMeteoClient(),
+                latitude=batch_input.origin_lat,
+                longitude=batch_input.origin_lon,
+                now_utc=now_utc,
+                batch_id=batch_input.batch_id,
+                fresh_ttl_hours=config.weather_fresh_ttl_hours,
+                stale_ttl_hours=config.weather_stale_ttl_hours,
+                required_start_utc=now_utc,
+                required_duration_hours=max(estimated_transits),
+                allow_nulls_outside_window=True,
+            )
+            if weather_result.freshness_status == "cached_stale":
+                raise ValueError(
+                    "Dispatch blocked: only stale cached origin weather is available. "
+                    "Refresh origin weather on Market & Weather and retry."
+                )
+
+            candidates = []
+            for (_market_row, quote), transit_hours in zip(market_candidates, estimated_transits):
+                weather_bundle = build_transit_weather_segments(
+                    fetch_result=weather_result,
+                    transit_start_utc=now_utc,
+                    transit_hours=transit_hours,
+                    extra_warnings=weather_warnings,
+                )
+                candidates.append(
+                    DispatchCandidateInput(
+                        strategy_type="direct_dispatch",
+                        market=quote,
+                        ambient_segments=list(weather_bundle.segments),
+                        weather_audit=weather_bundle.audit_snapshot,
+                    )
+                )
+                if include_verified_hubs and cold_hub_rows:
+                    for hub_row in cold_hub_rows:
+                        hub_input = ColdHubInput(
+                            facility_id=str(hub_row["facility_id"]),
+                            facility_name=str(hub_row["facility_name"]),
+                            latitude=float(hub_row["latitude"]),
+                            longitude=float(hub_row["longitude"]),
+                            chamber_temp_c=float(hub_row["chamber_temp_c"]),
+                            chamber_rh_pct=float(hub_row["chamber_rh_pct"]),
+                            available_capacity_kg=float(hub_row["available_capacity_kg"]),
+                            operational_status=str(hub_row["operational_status"]),
+                            ethylene_zone=str(hub_row["ethylene_zone"]),
+                            daily_fee_inr_per_kg=float(hub_row["daily_fee_inr_per_kg"]),
+                            handling_fee_inr_per_kg=float(hub_row["handling_fee_inr_per_kg"]),
+                            is_verified=bool(hub_row["is_verified"]),
+                            verification_source=hub_row["verification_source"],
+                            verified_at=hub_row["verified_at"],
+                            capacity_confirmed_at=hub_row["capacity_confirmed_at"],
+                            capacity_ttl_hours=int(hub_row["capacity_ttl_hours"]),
                         )
-                    )
+                        candidates.append(
+                            DispatchCandidateInput(
+                                strategy_type="precool_and_hold_dispatch",
+                                market=quote,
+                                cold_hub=hub_input,
+                                hold_hours=float(verified_hold_hours),
+                                ambient_segments=list(weather_bundle.segments),
+                                weather_audit=weather_bundle.audit_snapshot,
+                                human_threshold_exception=(
+                                    HumanThresholdException(
+                                        reviewer_id="operator-ui",
+                                        decision="authorize_exception",
+                                        reason="Operator-authorized Gate 4 exception for verified cold-hub evaluation.",
+                                        authorized_at=now_utc.isoformat(),
+                                    )
+                                    if authorize_threshold_exception
+                                    else None
+                                ),
+                            )
+                        )
 
-        price_adj = PriceAdjustmentConfig(
-            tier2_multiplier=config.uncalibrated_tier2_multiplier,
-            tier3_multiplier=config.uncalibrated_tier3_multiplier,
-            is_calibrated=False,
-        )
-        result = run_dispatch_optimization(
-            batch=batch_input,
-            profile=crop_entry.profile,
-            params=crop_entry.parameters,
-            crop_param_id=crop_entry.param_id,
-            candidates=candidates,
-            cost_config=cost_config,
-            price_adj=price_adj,
-            evaluation_time=now_utc,
-        )
-        saved_ids = save_recommendation_run(action_conn, result)
+            price_adj = PriceAdjustmentConfig(
+                tier2_multiplier=config.uncalibrated_tier2_multiplier,
+                tier3_multiplier=config.uncalibrated_tier3_multiplier,
+                is_calibrated=False,
+            )
+            result = run_dispatch_optimization(
+                batch=batch_input,
+                profile=crop_entry.profile,
+                params=crop_entry.parameters,
+                crop_param_id=crop_entry.param_id,
+                candidates=candidates,
+                cost_config=cost_config,
+                price_adj=price_adj,
+                evaluation_time=now_utc,
+            )
+            saved_ids = save_recommendation_run(action_conn, result)
         st.success(
             f"Optimization completed and saved. Run ID: {result.run_id} · "
             f"Saved option records: {len(saved_ids)}"
@@ -610,9 +598,6 @@ if submitted:
             "Optimization could not be completed. No success is claimed; check protected app logs "
             "for diagnostics."
         )
-    finally:
-        if action_conn is not None:
-            action_conn.close()
 
 st.caption(
     "Direct routes only in this integration. Cold-hub dispatch requires verified facility "

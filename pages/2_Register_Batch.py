@@ -7,28 +7,23 @@ from zoneinfo import ZoneInfo
 
 import streamlit as st
 
-from harvestshield.config import AppConfig
-from harvestshield.db.schema import initialize_database
 from harvestshield.domain.crop_registry import CropRegistry
 from harvestshield.ui.batches import BatchRegistrationError, register_batch
+from harvestshield.ui.db_session import load_ui_config, ui_db_session
 from harvestshield.ui.workflow_stepper import render_workflow_stepper
 
 st.title("Register Batch")
 render_workflow_stepper("register")
 st.write("Record harvested produce and its origin before quality assessment and dispatch planning.")
 
-config = AppConfig.from_env()
-conn = None
+config = load_ui_config()
 try:
-    conn = initialize_database(config.db_path)
-    CropRegistry.seed_defaults(conn)
-    crop_entries = CropRegistry.list_active_entries(conn)
+    with ui_db_session(config) as conn:
+        CropRegistry.seed_defaults(conn)
+        crop_entries = CropRegistry.list_active_entries(conn)
 except Exception:
     st.error("The batch registry is temporarily unavailable. Please try again.")
     crop_entries = []
-finally:
-    if conn is not None:
-        conn.close()
 
 if not crop_entries:
     st.warning("No active crop profiles are available. Batch registration is currently unavailable.")
@@ -51,19 +46,18 @@ with st.form("harvestshield_register_batch", clear_on_submit=True):
 
 if submitted:
     harvest_dt = datetime.combine(harvest_date, harvest_time).replace(tzinfo=ZoneInfo("Asia/Kolkata"))
-    write_conn = None
     try:
-        write_conn = initialize_database(config.db_path)
-        batch_id = register_batch(
-            write_conn,
-            crop_id=crop_options[selected_crop],
-            batch_label=batch_label,
-            harvest_timestamp=harvest_dt.isoformat(),
-            initial_weight_kg=float(quantity),
-            origin_label=origin_label,
-            origin_lat=float(latitude),
-            origin_lon=float(longitude),
-        )
+        with ui_db_session(config) as write_conn:
+            batch_id = register_batch(
+                write_conn,
+                crop_id=crop_options[selected_crop],
+                batch_label=batch_label,
+                harvest_timestamp=harvest_dt.isoformat(),
+                initial_weight_kg=float(quantity),
+                origin_label=origin_label,
+                origin_lat=float(latitude),
+                origin_lon=float(longitude),
+            )
         st.success("Batch registered successfully.")
         st.code(batch_id)
         st.info("Quality review is pending. The initial neutral quality factor is not an AI assessment and cannot establish dispatch eligibility.")
@@ -71,8 +65,5 @@ if submitted:
         st.error(f"Please correct the batch details: {exc}")
     except Exception:
         st.error("The batch could not be saved. Please check the details and try again.")
-    finally:
-        if write_conn is not None:
-            write_conn.close()
 
 st.caption("Crop deterioration parameters are illustrative and uncalibrated. Registration does not certify produce quality or food safety.")

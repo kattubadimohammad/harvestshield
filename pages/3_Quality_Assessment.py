@@ -6,8 +6,6 @@ import os
 
 import streamlit as st
 
-from harvestshield.config import AppConfig
-from harvestshield.db.schema import initialize_database
 from harvestshield.domain.crop_registry import CropRegistry
 from harvestshield.integrations.vision.exceptions import (
     VisionError,
@@ -18,6 +16,7 @@ from harvestshield.integrations.vision.exceptions import (
 from harvestshield.integrations.vision.gemini_client import GeminiVisionClient, VisionConfig
 from harvestshield.integrations.vision.image_intake import validate_and_sanitize_image
 from harvestshield.integrations.vision.q_eff_mapper import propose_uncalibrated_q_eff
+from harvestshield.ui.db_session import load_ui_config, ui_db_session
 from harvestshield.ui.explainability import build_explainable_quality_card
 from harvestshield.ui.quality_card_view import render_explainable_quality_card
 from harvestshield.ui.workflow_stepper import render_workflow_stepper
@@ -36,7 +35,7 @@ st.warning(
     "Human review is required before quality can inform dispatch."
 )
 
-config = AppConfig.from_env()
+config = load_ui_config()
 api_key = config.gemini_api_key
 if not api_key:
     try:
@@ -44,17 +43,13 @@ if not api_key:
     except Exception:
         api_key = None
 
-conn = None
 try:
-    conn = initialize_database(config.db_path)
-    CropRegistry.seed_defaults(conn)
-    batches = list_batches_pending_vision(conn)
+    with ui_db_session(config) as conn:
+        CropRegistry.seed_defaults(conn)
+        batches = list_batches_pending_vision(conn)
 except Exception:
     st.error("The batch registry is temporarily unavailable. Please try again.")
     batches = []
-finally:
-    if conn is not None:
-        conn.close()
 
 if not batches:
     st.info("No registered batches are waiting for a first image assessment.")
@@ -96,15 +91,10 @@ if st.button("Assess visible quality", type="primary", disabled=uploaded is None
             uploaded.getvalue(),
             source_name=uploaded.name,
         )
-        assessment_conn = None
-        try:
-            assessment_conn = initialize_database(config.db_path)
+        with ui_db_session(config) as assessment_conn:
             crop_entry = CropRegistry.get_active_entry(
                 assessment_conn, str(selected_batch["crop_id"])
             )
-        finally:
-            if assessment_conn is not None:
-                assessment_conn.close()
 
         default_vision_cfg = VisionConfig()
         resolved_model = (
@@ -132,18 +122,13 @@ if st.button("Assess visible quality", type="primary", disabled=uploaded is None
         )
         proposal = propose_uncalibrated_q_eff(assessment)
 
-        save_conn = None
-        try:
-            save_conn = initialize_database(config.db_path)
+        with ui_db_session(config) as save_conn:
             persist_vision_assessment_for_batch(
                 save_conn,
                 batch_id=str(selected_batch["batch_id"]),
                 assessment=assessment,
                 proposal=proposal,
             )
-        finally:
-            if save_conn is not None:
-                save_conn.close()
 
         st.success("Image assessment saved. Human review is pending.")
         card = build_explainable_quality_card(

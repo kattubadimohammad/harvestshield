@@ -18,13 +18,12 @@ from harvestshield.ui.workflow_stepper import render_workflow_stepper
 
 import streamlit as st
 
-from harvestshield.config import AppConfig
-from harvestshield.db.schema import initialize_database
 from harvestshield.integrations.vision.models import HumanQualityReview
 from harvestshield.integrations.vision.repository import (
     apply_human_vision_review,
     get_batch_vision_audit,
 )
+from harvestshield.ui.db_session import load_ui_config, ui_db_session
 
 st.title("Human Review & Approval")
 render_workflow_stepper("review")
@@ -46,28 +45,24 @@ if not reviewer_credentials:
         "your local .streamlit/secrets.toml file before submitting a review."
     )
 
-config = AppConfig.from_env()
-conn = None
+config = load_ui_config()
 try:
-    conn = initialize_database(config.db_path)
-    rows = conn.execute(
-        """
-        SELECT batch_id, batch_label, crop_id, harvest_timestamp,
-               initial_weight_kg, origin_label, ai_assessment_id,
-               ai_quality_factor, ai_confidence, ai_defect_severity,
-               effective_quality_factor, human_review_status
-        FROM harvest_batches
-        WHERE ai_assessment_id IS NOT NULL AND human_review_status = 'pending_review'
-        ORDER BY ai_assessed_at DESC, batch_label ASC
-        """
-    ).fetchall()
-    batches = [dict(row) for row in rows]
+    with ui_db_session(config) as conn:
+        rows = conn.execute(
+            """
+            SELECT batch_id, batch_label, crop_id, harvest_timestamp,
+                   initial_weight_kg, origin_label, ai_assessment_id,
+                   ai_quality_factor, ai_confidence, ai_defect_severity,
+                   effective_quality_factor, human_review_status
+            FROM harvest_batches
+            WHERE ai_assessment_id IS NOT NULL AND human_review_status = 'pending_review'
+            ORDER BY ai_assessed_at DESC, batch_label ASC
+            """
+        ).fetchall()
+        batches = [dict(row) for row in rows]
 except Exception:
     st.error("The batch review queue is temporarily unavailable.")
     batches = []
-finally:
-    if conn is not None:
-        conn.close()
 
 if not batches:
     st.info("There are no pending AI assessments to review.")
@@ -87,13 +82,8 @@ st.caption(
     f"Origin: {batch['origin_label']}"
 )
 
-review_conn = None
-try:
-    review_conn = initialize_database(config.db_path)
+with ui_db_session(config) as review_conn:
     audit = get_batch_vision_audit(review_conn, str(batch["batch_id"]))
-finally:
-    if review_conn is not None:
-        review_conn.close()
 
 payload = audit.get("ai_assessment_payload", {})
 assessment = payload.get("assessment", {}) if isinstance(payload, dict) else {}
@@ -168,11 +158,8 @@ if submitted:
             notes=notes,
             reviewed_at=datetime.now(timezone.utc).isoformat(),
         )
-        save_conn = initialize_database(config.db_path)
-        try:
+        with ui_db_session(config) as save_conn:
             apply_human_vision_review(save_conn, batch_id=str(batch["batch_id"]), review=review)
-        finally:
-            save_conn.close()
         if decision == "reject_mismatch_or_invalid":
             st.error("Assessment rejected. This batch remains ineligible for dispatch.")
         elif decision == "manual_override":

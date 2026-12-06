@@ -4,9 +4,8 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from harvestshield.config import AppConfig
-from harvestshield.db.schema import initialize_database
 from harvestshield.integrations.vision.repository import get_batch_vision_audit
+from harvestshield.ui.db_session import load_ui_config, ui_db_session
 from harvestshield.ui.explainability import (
     build_explainable_quality_card,
     build_human_review_diff,
@@ -25,89 +24,108 @@ st.caption(
     "records shown in the selected view; no operational data is changed."
 )
 
-config = AppConfig.from_env()
-conn = None
+_BATCH_COLS = [
+    "Batch ID", "Batch", "Crop", "Harvest timestamp", "Initial quantity (kg)",
+    "Origin", "AI assessment ID", "AI confidence", "AI defect severity",
+    "Human review status", "Reviewer ID", "Reviewed at (UTC)",
+    "Effective quality factor", "Registered at (UTC)",
+]
+_REC_COLS = [
+    "Run ID", "Batch", "Batch ID", "Target market", "Strategy", "Rank",
+    "Feasible", "Rejection reason", "Estimated distance (km)",
+    "Estimated transit (hours)", "Observed base price (INR/kg)", "Price basis",
+    "Marketable quantity (kg)", "Estimated spoilage loss (kg)",
+    "Estimated gross revenue (INR)", "Estimated net return (INR)",
+    "Scientific safety status", "Calibration status", "Saved at (UTC)",
+]
+_OUTCOME_COLS = [
+    "Outcome ID", "Batch", "Batch ID", "Actual market",
+    "Actual sold quantity (kg)", "Actual spoilage (kg)",
+    "Actual sale price (INR/kg)", "Actual total costs (INR)",
+    "Actual net return (INR)", "Notes", "Recorded at (UTC)",
+]
+
+config = load_ui_config()
 try:
-    conn = initialize_database(config.db_path)
-    batches = pd.read_sql_query(
-        """
-        SELECT
-            batch_id AS "Batch ID",
-            batch_label AS "Batch",
-            crop_id AS "Crop",
-            harvest_timestamp AS "Harvest timestamp",
-            initial_weight_kg AS "Initial quantity (kg)",
-            origin_label AS "Origin",
-            ai_assessment_id AS "AI assessment ID",
-            ai_confidence AS "AI confidence",
-            ai_defect_severity AS "AI defect severity",
-            human_review_status AS "Human review status",
-            human_reviewer_id AS "Reviewer ID",
-            human_reviewed_at AS "Reviewed at (UTC)",
-            effective_quality_factor AS "Effective quality factor",
-            created_at AS "Registered at (UTC)"
-        FROM harvest_batches
-        ORDER BY created_at DESC, batch_label ASC
-        """,
-        conn,
-    )
-    recommendations = pd.read_sql_query(
-        """
-        SELECT
-            r.run_id AS "Run ID",
-            b.batch_label AS "Batch",
-            b.batch_id AS "Batch ID",
-            m.market_name AS "Target market",
-            r.strategy_type AS "Strategy",
-            r.rank_order AS "Rank",
-            r.is_feasible AS "Feasible",
-            r.rejection_reason AS "Rejection reason",
-            r.est_road_distance_km AS "Estimated distance (km)",
-            r.est_transit_hours AS "Estimated transit (hours)",
-            r.observed_base_price_inr_per_kg AS "Observed base price (INR/kg)",
-            r.price_basis_type AS "Price basis",
-            r.est_marketable_qty_kg AS "Marketable quantity (kg)",
-            r.est_spoilage_loss_kg AS "Estimated spoilage loss (kg)",
-            r.gross_revenue_inr AS "Estimated gross revenue (INR)",
-            r.net_return_inr AS "Estimated net return (INR)",
-            r.scientific_safety_status AS "Scientific safety status",
-            r.calibration_status AS "Calibration status",
-            r.created_at AS "Saved at (UTC)"
-        FROM dispatch_recommendations r
-        JOIN harvest_batches b ON b.batch_id = r.batch_id
-        JOIN market_locations m ON m.market_id = r.target_market_id
-        ORDER BY r.created_at DESC, r.run_id, r.rank_order
-        """,
-        conn,
-    )
-    outcomes = pd.read_sql_query(
-        """
-        SELECT
-            o.outcome_id AS "Outcome ID",
-            b.batch_label AS "Batch",
-            b.batch_id AS "Batch ID",
-            m.market_name AS "Actual market",
-            o.actual_sold_weight_kg AS "Actual sold quantity (kg)",
-            o.actual_spoilage_kg AS "Actual spoilage (kg)",
-            o.actual_sale_price_inr_per_kg AS "Actual sale price (INR/kg)",
-            o.actual_total_costs_inr AS "Actual total costs (INR)",
-            o.actual_net_return_inr AS "Actual net return (INR)",
-            o.farmer_notes AS "Notes",
-            o.recorded_at AS "Recorded at (UTC)"
-        FROM actual_batch_outcomes o
-        JOIN harvest_batches b ON b.batch_id = o.batch_id
-        JOIN market_locations m ON m.market_id = o.actual_market_id
-        ORDER BY o.recorded_at DESC
-        """,
-        conn,
-    )
+    with ui_db_session(config) as conn:
+        batch_rows = conn.execute(
+            """
+            SELECT
+                batch_id AS "Batch ID",
+                batch_label AS "Batch",
+                crop_id AS "Crop",
+                harvest_timestamp AS "Harvest timestamp",
+                initial_weight_kg AS "Initial quantity (kg)",
+                origin_label AS "Origin",
+                ai_assessment_id AS "AI assessment ID",
+                ai_confidence AS "AI confidence",
+                ai_defect_severity AS "AI defect severity",
+                human_review_status AS "Human review status",
+                human_reviewer_id AS "Reviewer ID",
+                human_reviewed_at AS "Reviewed at (UTC)",
+                effective_quality_factor AS "Effective quality factor",
+                created_at AS "Registered at (UTC)"
+            FROM harvest_batches
+            ORDER BY created_at DESC, batch_label ASC
+            """
+        ).fetchall()
+        batches = pd.DataFrame([dict(r) for r in batch_rows], columns=_BATCH_COLS)
+
+        rec_rows = conn.execute(
+            """
+            SELECT
+                r.run_id AS "Run ID",
+                b.batch_label AS "Batch",
+                b.batch_id AS "Batch ID",
+                m.market_name AS "Target market",
+                r.strategy_type AS "Strategy",
+                r.rank_order AS "Rank",
+                r.is_feasible AS "Feasible",
+                r.rejection_reason AS "Rejection reason",
+                r.est_road_distance_km AS "Estimated distance (km)",
+                r.est_transit_hours AS "Estimated transit (hours)",
+                r.observed_base_price_inr_per_kg AS "Observed base price (INR/kg)",
+                r.price_basis_type AS "Price basis",
+                r.est_marketable_qty_kg AS "Marketable quantity (kg)",
+                r.est_spoilage_loss_kg AS "Estimated spoilage loss (kg)",
+                r.gross_revenue_inr AS "Estimated gross revenue (INR)",
+                r.net_return_inr AS "Estimated net return (INR)",
+                r.scientific_safety_status AS "Scientific safety status",
+                r.calibration_status AS "Calibration status",
+                r.created_at AS "Saved at (UTC)"
+            FROM dispatch_recommendations r
+            JOIN harvest_batches b ON b.batch_id = r.batch_id
+            JOIN market_locations m ON m.market_id = r.target_market_id
+            ORDER BY r.created_at DESC, r.run_id, r.rank_order
+            """
+        ).fetchall()
+        recommendations = pd.DataFrame([dict(r) for r in rec_rows], columns=_REC_COLS)
+
+        outcome_rows = conn.execute(
+            """
+            SELECT
+                o.outcome_id AS "Outcome ID",
+                b.batch_label AS "Batch",
+                b.batch_id AS "Batch ID",
+                m.market_name AS "Actual market",
+                o.actual_sold_weight_kg AS "Actual sold quantity (kg)",
+                o.actual_spoilage_kg AS "Actual spoilage (kg)",
+                o.actual_sale_price_inr_per_kg AS "Actual sale price (INR/kg)",
+                o.actual_total_costs_inr AS "Actual total costs (INR)",
+                o.actual_net_return_inr AS "Actual net return (INR)",
+                o.farmer_notes AS "Notes",
+                o.recorded_at AS "Recorded at (UTC)"
+            FROM actual_batch_outcomes o
+            JOIN harvest_batches b ON b.batch_id = o.batch_id
+            JOIN market_locations m ON m.market_id = o.actual_market_id
+            ORDER BY o.recorded_at DESC
+            """
+        ).fetchall()
+        outcomes = pd.DataFrame([dict(r) for r in outcome_rows], columns=_OUTCOME_COLS)
 except Exception as exc:
     st.error("Reports could not be loaded from the application database.")
     st.caption(f"Diagnostic: {type(exc).__name__}. No records were changed.")
     st.stop()
-finally:
-    if conn is not None:
-        conn.close()
 
 batch_count = len(batches)
 recommendation_count = len(recommendations)
@@ -158,15 +176,10 @@ else:
             selected_audit_label = st.selectbox(
                 "Select assessed batch", list(audit_labels), key="history_audit_batch"
             )
-            audit_conn = None
-            try:
-                audit_conn = initialize_database(config.db_path)
+            with ui_db_session(config) as audit_conn:
                 audit_record = get_batch_vision_audit(
                     audit_conn, audit_labels[selected_audit_label]
                 )
-            finally:
-                if audit_conn is not None:
-                    audit_conn.close()
             payload = audit_record.get("ai_assessment_payload", {})
             render_human_review_diff(
                 build_human_review_diff(audit_record, audit=audit_record)

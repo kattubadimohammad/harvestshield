@@ -10,8 +10,6 @@ from datetime import datetime, timezone
 import pandas as pd
 import streamlit as st
 
-from harvestshield.config import AppConfig
-from harvestshield.db.schema import initialize_database
 from harvestshield.integrations.market_prices import AgmarknetV2Client, MandiPriceService
 from harvestshield.integrations.market_prices.exceptions import MarketPriceError
 from harvestshield.integrations.market_prices.market_registry import (
@@ -23,6 +21,7 @@ from harvestshield.integrations.weather import (
     WeatherError,
     get_weather_for_origin,
 )
+from harvestshield.ui.db_session import load_ui_config, ui_db_session
 from harvestshield.ui.workflow_stepper import render_workflow_stepper
 
 st.title("Market & Weather")
@@ -33,34 +32,30 @@ st.caption(
     "Origin weather is a proxy for the harvest location, not route-wide weather telemetry."
 )
 
-config = AppConfig.from_env()
-conn = None
+config = load_ui_config()
 try:
-    conn = initialize_database(config.db_path)
-    batches = conn.execute(
-        """
-        SELECT batch_id, batch_label, crop_id, origin_label, origin_lat, origin_lon,
-               harvest_timestamp, initial_weight_kg
-        FROM harvest_batches
-        ORDER BY harvest_timestamp DESC
-        """
-    ).fetchall()
-    markets = conn.execute(
-        """
-        SELECT market_id, market_name, agmarknet_market_name, district, state,
-               latitude, longitude
-        FROM market_locations
-        WHERE is_verified = 1
-        ORDER BY state, district, market_name
-        """
-    ).fetchall()
+    with ui_db_session(config) as conn:
+        batches = conn.execute(
+            """
+            SELECT batch_id, batch_label, crop_id, origin_label, origin_lat, origin_lon,
+                   harvest_timestamp, initial_weight_kg
+            FROM harvest_batches
+            ORDER BY harvest_timestamp DESC
+            """
+        ).fetchall()
+        markets = conn.execute(
+            """
+            SELECT market_id, market_name, agmarknet_market_name, district, state,
+                   latitude, longitude
+            FROM market_locations
+            WHERE is_verified = 1
+            ORDER BY state, district, market_name
+            """
+        ).fetchall()
 except Exception:
     st.error("Market and weather records could not be loaded. Please refresh and try again.")
     batches = []
     markets = []
-finally:
-    if conn is not None:
-        conn.close()
 
 if not batches:
     st.info("Register a harvest batch first to retrieve weather for its recorded origin.")
@@ -80,19 +75,18 @@ st.write(
 )
 st.write("Fetch an hourly temperature and relative-humidity forecast for this origin.")
 if st.button("Fetch origin weather", type="primary", width="stretch"):
-    weather_conn = None
     try:
-        weather_conn = initialize_database(config.db_path)
-        result, warnings = get_weather_for_origin(
-            conn=weather_conn,
-            client=OpenMeteoClient(),
-            latitude=float(batch["origin_lat"]),
-            longitude=float(batch["origin_lon"]),
-            now_utc=datetime.now(timezone.utc),
-            batch_id=batch["batch_id"],
-            fresh_ttl_hours=config.weather_fresh_ttl_hours,
-            stale_ttl_hours=config.weather_stale_ttl_hours,
-        )
+        with ui_db_session(config) as weather_conn:
+            result, warnings = get_weather_for_origin(
+                conn=weather_conn,
+                client=OpenMeteoClient(),
+                latitude=float(batch["origin_lat"]),
+                longitude=float(batch["origin_lon"]),
+                now_utc=datetime.now(timezone.utc),
+                batch_id=batch["batch_id"],
+                fresh_ttl_hours=config.weather_fresh_ttl_hours,
+                stale_ttl_hours=config.weather_stale_ttl_hours,
+            )
         st.success(
             "Weather loaded from Open-Meteo."
             if result.freshness_status == "live"
@@ -118,9 +112,6 @@ if st.button("Fetch origin weather", type="primary", width="stretch"):
         st.warning(f"Weather is unavailable: {exc}")
     except Exception:
         st.error("Weather could not be retrieved. No weather values have been assumed.")
-    finally:
-        if weather_conn is not None:
-            weather_conn.close()
 
 st.divider()
 st.markdown("### Mandi price observations")
@@ -135,12 +126,11 @@ if not markets:
         "Kolar market-area reference used for distance estimates, not a surveyed gate coordinate."
     )
     if st.button("Verify and configure Kolar APMC", type="primary"):
-        market_conn = None
         try:
-            market_conn = initialize_database(config.db_path)
-            configured = verify_and_configure_kolar_market(
-                market_conn, AgmarknetV2Client()
-            )
+            with ui_db_session(config) as market_conn:
+                configured = verify_and_configure_kolar_market(
+                    market_conn, AgmarknetV2Client()
+                )
             st.success(
                 f"{configured.market_name} verified in the live AGMARKNET catalogue "
                 f"(market ID {configured.agmarknet_market_id}) and saved."
@@ -154,9 +144,6 @@ if not markets:
             st.error(
                 "Kolar APMC could not be configured. No unverified market was saved."
             )
-        finally:
-            if market_conn is not None:
-                market_conn.close()
 else:
     market_labels = {
         f"{row['market_name']} · {row['district']}, {row['state']}": row
@@ -174,20 +161,19 @@ else:
             "do not interpret optimizer distance as surveyed gate-to-gate distance."
         )
     if st.button("Fetch last-week mandi prices (selected market)", width="stretch"):
-        price_conn = None
         try:
-            price_conn = initialize_database(config.db_path)
-            ag_client = AgmarknetV2Client()
-            service = MandiPriceService(
-                price_conn,
-                agmarknet_v2_client=ag_client,
-                fresh_ttl_hours=config.price_fresh_ttl_days * 24,
-                stale_ttl_hours=config.price_stale_ttl_days * 24,
-            )
-            prices = service.fetch_and_store_agmarknet_v2_prices(
-                crop_id=batch["crop_id"],
-                market_id=market["market_id"],
-            )
+            with ui_db_session(config) as price_conn:
+                ag_client = AgmarknetV2Client()
+                service = MandiPriceService(
+                    price_conn,
+                    agmarknet_v2_client=ag_client,
+                    fresh_ttl_hours=config.price_fresh_ttl_days * 24,
+                    stale_ttl_hours=config.price_stale_ttl_days * 24,
+                )
+                prices = service.fetch_and_store_agmarknet_v2_prices(
+                    crop_id=batch["crop_id"],
+                    market_id=market["market_id"],
+                )
             if not prices:
                 st.warning(
                     "AGMARKNET returned no usable numeric observations for this crop and market. "
@@ -216,48 +202,39 @@ else:
             st.warning(f"Mandi prices are unavailable: {exc}")
         except Exception:
             st.error("Mandi prices could not be retrieved. No price has been assumed.")
-        finally:
-            if price_conn is not None:
-                price_conn.close()
 
     if len(markets) > 1 and st.button("Fetch last-week prices for ALL verified markets", width="stretch"):
-        all_conn = None
         try:
-            all_conn = initialize_database(config.db_path)
-            ag_client = AgmarknetV2Client()
-            service = MandiPriceService(
-                all_conn,
-                agmarknet_v2_client=ag_client,
-                fresh_ttl_hours=config.price_fresh_ttl_days * 24,
-                stale_ttl_hours=config.price_stale_ttl_days * 24,
-            )
-            total_saved = 0
-            for m_row in markets:
-                try:
-                    fetched = service.fetch_and_store_agmarknet_v2_prices(
-                        crop_id=batch["crop_id"],
-                        market_id=m_row["market_id"],
-                    )
-                    total_saved += len(fetched)
-                    if fetched:
-                        st.write(f"• {m_row['market_name']}: {len(fetched)} observation(s) saved.")
-                    else:
-                        detail = "; ".join(ag_client.last_fetch_notes) or "no usable prices reported"
-                        st.info(f"• {m_row['market_name']}: 0 observations saved ({detail}).")
-                except MarketPriceError as exc:
-                    st.warning(f"• {m_row['market_name']}: unavailable ({exc})")
-            if total_saved:
-                st.success(f"Saved {total_saved} total observation(s) across verified markets.")
+            with ui_db_session(config) as all_conn:
+                ag_client = AgmarknetV2Client()
+                service = MandiPriceService(
+                    all_conn,
+                    agmarknet_v2_client=ag_client,
+                    fresh_ttl_hours=config.price_fresh_ttl_days * 24,
+                    stale_ttl_hours=config.price_stale_ttl_days * 24,
+                )
+                total_saved = 0
+                for m_row in markets:
+                    try:
+                        fetched = service.fetch_and_store_agmarknet_v2_prices(
+                            crop_id=batch["crop_id"],
+                            market_id=m_row["market_id"],
+                        )
+                        total_saved += len(fetched)
+                        if fetched:
+                            st.write(f"• {m_row['market_name']}: {len(fetched)} observation(s) saved.")
+                        else:
+                            detail = "; ".join(ag_client.last_fetch_notes) or "no usable prices reported"
+                            st.info(f"• {m_row['market_name']}: 0 observations saved ({detail}).")
+                    except MarketPriceError as exc:
+                        st.warning(f"• {m_row['market_name']}: unavailable ({exc})")
+                if total_saved:
+                    st.success(f"Saved {total_saved} total observation(s) across verified markets.")
         except Exception:
             st.error("Multi-market price fetch could not be completed.")
-        finally:
-            if all_conn is not None:
-                all_conn.close()
 
     # Stored multi-market comparison for the selected crop
-    obs_conn = None
-    try:
-        obs_conn = initialize_database(config.db_path)
+    with ui_db_session(config) as obs_conn:
         obs_service = MandiPriceService(
             obs_conn,
             fresh_ttl_hours=config.price_fresh_ttl_days * 24,
@@ -267,9 +244,6 @@ else:
             crop_id=batch["crop_id"],
             now_utc=datetime.now(timezone.utc),
         )
-    finally:
-        if obs_conn is not None:
-            obs_conn.close()
 
     if stored_obs:
         st.markdown("#### Stored multi-market price comparison")
@@ -367,21 +341,20 @@ with st.expander("Verify & add another AGMARKNET market"):
         add_submitted = st.form_submit_button("Verify & save market")
 
     if add_submitted:
-        add_conn = None
         try:
-            add_conn = initialize_database(config.db_path)
-            res = verify_and_register_market(
-                add_conn,
-                AgmarknetV2Client(),
-                market_id=m_id,
-                market_name=m_name,
-                state_name=m_state,
-                district_name=m_district,
-                latitude=float(m_lat),
-                longitude=float(m_lon),
-                default_commission_pct=float(m_comm),
-                default_cess_pct=float(m_cess),
-            )
+            with ui_db_session(config) as add_conn:
+                res = verify_and_register_market(
+                    add_conn,
+                    AgmarknetV2Client(),
+                    market_id=m_id,
+                    market_name=m_name,
+                    state_name=m_state,
+                    district_name=m_district,
+                    latitude=float(m_lat),
+                    longitude=float(m_lon),
+                    default_commission_pct=float(m_comm),
+                    default_cess_pct=float(m_cess),
+                )
             st.success(
                 f"{res.market_name} verified in live AGMARKNET catalogue "
                 f"(ID {res.agmarknet_market_id}) and saved."
@@ -391,9 +364,6 @@ with st.expander("Verify & add another AGMARKNET market"):
             st.error(f"Market verification failed: {exc}")
         except Exception:
             st.error("Market could not be saved. No unverified market was added.")
-        finally:
-            if add_conn is not None:
-                add_conn.close()
 
 st.caption(
     "These observations provide decision context only. The dispatch optimizer must still "
