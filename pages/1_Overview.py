@@ -1,36 +1,107 @@
-"""HarvestShield overview page."""
+"""HarvestShield overview page — problem, architecture, and live readiness."""
+
+from __future__ import annotations
 
 import streamlit as st
 
+from harvestshield.config import AppConfig
+from harvestshield.db.schema import initialize_database
+from harvestshield.domain.crop_registry import CropRegistry
+
 st.title("Overview")
 st.write(
-    "HarvestShield connects produce intake, visible-quality review, market intelligence, "
-    "weather context and dispatch decision support."
+    "**HarvestShield** is an AI- and weather-aware post-harvest dispatch decision-support "
+    "system built to help farmers and aggregators reduce perishable spoilage and choose "
+    "higher-net-return markets."
 )
-st.info(
-    "Start with Register Batch. Quality assessments require configured Gemini access and "
-    "available provider quota. A human review is required before quality can influence dispatch."
+
+st.markdown("### 1. The Agricultural Problem")
+st.write(
+    "Fresh produce loses value rapidly after harvest under high ambient heat and humidity. "
+    "Smallholder farmers and FPOs often dispatch blindly to the nearest mandi without "
+    "knowing whether transit heat will degrade quality, whether another verified mandi "
+    "offers a better net return after transport and commission, or whether pre-cooling "
+    "in a cold hub is justified."
 )
-st.markdown("### Prototype status")
-col1, col2, col3 = st.columns(3)
-col1.metric("Batch registration", "Implemented")
-col2.metric("Gemini vision", "Quota / key dependent")
-col3.metric("Dispatch optimizer", "Prerequisite-gated")
+
+st.markdown("### 2. How HarvestShield Solves It")
+col_a, col_b = st.columns(2)
+with col_a:
+    st.markdown(
+        "- **Surface AI + Human Gate:** Gemini Vision extracts structured visible observations, "
+        "limitations, and uncertainty flags—never auto-applying scores without human approval.\n"
+        "- **Live Context:** Fetches origin-anchored Open-Meteo hourly temperature/humidity "
+        "and verified AGMARKNET 2.0 mandi modal prices with strict unit & freshness checks."
+    )
+with col_b:
+    st.markdown(
+        "- **Deterministic Spoilage & Cost Engine:** Computes VPD moisture loss, Q10 decay, "
+        "and cost waterfalls in Python—never delegating math or prices to an LLM.\n"
+        "- **5-Gate Cold-Hub Safety:** Evaluates facility verification, fresh capacity, "
+        "chilling/freezing thresholds, humidity, and ethylene compatibility before recommending cold storage."
+    )
+
+config = AppConfig.from_env()
+stats = {
+    "batches": 0,
+    "approved": 0,
+    "markets": 0,
+    "runs": 0,
+}
+conn = None
+try:
+    conn = initialize_database(config.db_path)
+    CropRegistry.seed_defaults(conn)
+    stats["batches"] = int(conn.execute("SELECT COUNT(*) FROM harvest_batches").fetchone()[0])
+    stats["approved"] = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM harvest_batches "
+            "WHERE human_review_status IN ('accepted_unmodified', 'manually_overridden')"
+        ).fetchone()[0]
+    )
+    stats["markets"] = int(
+        conn.execute("SELECT COUNT(*) FROM market_locations WHERE is_verified = 1").fetchone()[0]
+    )
+    stats["runs"] = int(
+        conn.execute("SELECT COUNT(DISTINCT run_id) FROM dispatch_recommendations").fetchone()[0]
+    )
+except Exception:
+    pass
+finally:
+    if conn is not None:
+        conn.close()
+
+st.markdown("### 3. Live Workspace Readiness")
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("Registered batches", stats["batches"])
+m2.metric("Human-approved batches", stats["approved"])
+m3.metric("Verified mandis", stats["markets"])
+m4.metric("Saved dispatch runs", stats["runs"])
+
+gemini_configured = bool(config.gemini_api_key)
+if not gemini_configured:
+    try:
+        gemini_configured = bool(str(st.secrets.get("GEMINI_API_KEY", "")).strip())
+    except Exception:
+        gemini_configured = False
+
 st.caption(
-    "The application pages are implemented, but a public page load does not verify every live "
-    "integration. Market prices, weather, and dispatch results depend on current source availability "
-    "and valid batch evidence."
+    f"Vision model: `{config.gemini_model_name}` · "
+    f"Gemini key configured: `{'Yes' if gemini_configured else 'No'}` · "
+    "Public page load does not invoke external APIs."
 )
-st.markdown("### Recommended workflow")
-st.markdown(
-    "1. Register a batch.\n"
-    "2. Assess visible quality when Gemini is available.\n"
-    "3. Complete authenticated human review.\n"
-    "4. Fetch market and origin-weather evidence.\n"
-    "5. Run dispatch only when all eligibility checks pass.\n"
-    "6. Review saved records in Reports & History."
-)
+
 st.info(
-    "Use Demo Walkthrough for an illustrative explanation only. Its example is fictional and "
-    "does not represent a live assessment, verified market quote, forecast, or recommendation."
+    "Start with **Register Batch** in the sidebar, or open **Demo Walkthrough** for an "
+    "interactive, zero-API simulation using clearly labelled fictional inputs."
+)
+
+st.markdown("### 4. Recommended Live Workflow")
+st.markdown(
+    "1. **Register Batch** — record crop, harvest time, quantity, and origin.\n"
+    "2. **Quality Assessment** — upload a produce image for Gemini surface inspection.\n"
+    "3. **Human Review** — authenticated reviewer accepts, overrides, or rejects the AI proposal.\n"
+    "4. **Market & Weather** — verify AGMARKNET mandis and fetch origin weather & mandi prices.\n"
+    "5. **Dispatch Optimizer** — compare direct dispatch vs. cold-hub routing when all gates pass.\n"
+    "6. **Reports & History** — inspect audit trails, AI vs. human diffs, and export CSVs."
 )

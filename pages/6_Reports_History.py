@@ -15,8 +15,10 @@ from harvestshield.ui.quality_card_view import (
     render_explainable_quality_card,
     render_human_review_diff,
 )
+from harvestshield.ui.workflow_stepper import render_workflow_stepper
 
 st.title("Reports & History")
+render_workflow_stepper("history")
 st.write("Review saved batches, recommendation snapshots, and recorded outcomes.")
 st.caption(
     "This page reads persisted application records. CSV exports contain only the "

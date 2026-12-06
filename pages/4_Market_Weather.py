@@ -23,8 +23,10 @@ from harvestshield.integrations.weather import (
     WeatherError,
     get_weather_for_origin,
 )
+from harvestshield.ui.workflow_stepper import render_workflow_stepper
 
 st.title("Market & Weather")
+render_workflow_stepper("market")
 st.write("Review mandi price observations and origin-anchored weather for a registered batch.")
 st.caption(
     "Mandi modal prices are dated market observations, not guaranteed sale prices. "

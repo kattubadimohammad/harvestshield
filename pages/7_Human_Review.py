@@ -14,6 +14,7 @@ from harvestshield.ui.quality_card_view import (
     render_human_review_diff,
 )
 from harvestshield.ui.reviewer_auth import verify_reviewer_credentials
+from harvestshield.ui.workflow_stepper import render_workflow_stepper
 
 import streamlit as st
 
@@ -26,6 +27,7 @@ from harvestshield.integrations.vision.repository import (
 )
 
 st.title("Human Review & Approval")
+render_workflow_stepper("review")
 st.write("Review the saved AI observations before the quality factor can influence dispatch planning.")
 st.warning(
     "Reviewer ID and passphrase must match a locally configured reviewer credential. "

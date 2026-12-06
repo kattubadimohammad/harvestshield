@@ -18,12 +18,14 @@ from harvestshield.integrations.vision.image_intake import validate_and_sanitize
 from harvestshield.integrations.vision.q_eff_mapper import propose_uncalibrated_q_eff
 from harvestshield.ui.explainability import build_explainable_quality_card
 from harvestshield.ui.quality_card_view import render_explainable_quality_card
+from harvestshield.ui.workflow_stepper import render_workflow_stepper
 from harvestshield.ui.vision import (
     list_batches_pending_vision,
     persist_vision_assessment_for_batch,
 )
 
 st.title("Quality Assessment")
+render_workflow_stepper("quality")
 st.write("Upload a produce image and assess visible surface characteristics for a registered batch.")
 
 st.warning(

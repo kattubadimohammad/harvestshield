@@ -11,8 +11,10 @@ from harvestshield.config import AppConfig
 from harvestshield.db.schema import initialize_database
 from harvestshield.domain.crop_registry import CropRegistry
 from harvestshield.ui.batches import BatchRegistrationError, register_batch
+from harvestshield.ui.workflow_stepper import render_workflow_stepper
 
 st.title("Register Batch")
+render_workflow_stepper("register")
 st.write("Record harvested produce and its origin before quality assessment and dispatch planning.")
 
 config = AppConfig.from_env()
