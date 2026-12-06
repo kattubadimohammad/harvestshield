@@ -184,19 +184,25 @@ def build_human_review_diff(
         ai_q_raw = batch_row.get("ai_quality_factor")
     ai_q = float(ai_q_raw) if ai_q_raw is not None else None
 
-    human_q_raw = batch_row.get("effective_quality_factor")
-    human_q = float(human_q_raw) if human_q_raw is not None else None
-
     review_status = str(batch_row.get("human_review_status") or "pending_review")
+    is_approved = review_status in {"accepted_unmodified", "manually_overridden"}
+
+    human_q_raw = batch_row.get("effective_quality_factor")
+    human_q = float(human_q_raw) if (is_approved and human_q_raw is not None) else None
+
     q_delta = (
         round(human_q - ai_q, 4)
-        if (ai_q is not None and human_q is not None and review_status in {"accepted_unmodified", "manually_overridden"})
+        if (ai_q is not None and human_q is not None and is_approved)
         else None
     )
 
     ai_defect = str(raw.get("defect_severity") or batch_row.get("ai_defect_severity") or "unknown")
-    human_defect = str(batch_row.get("ai_defect_severity") or "unknown")
-    override_used = bool(batch_row.get("human_override_used", 0)) or review_status == "manually_overridden"
+    human_defect = (
+        str(batch_row.get("ai_defect_severity") or "unknown")
+        if is_approved
+        else ("Not approved" if review_status == "rejected_mismatch_or_invalid" else "Pending")
+    )
+    override_used = review_status == "manually_overridden"
 
     if review_status == "accepted_unmodified":
         summary = "Human reviewer verified and accepted the AI proposal unchanged."

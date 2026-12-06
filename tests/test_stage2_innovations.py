@@ -205,3 +205,91 @@ def test_dispatch_optimizer_ui_populates_variety_selector(
     assert "Hybrid" in variety_box.options
     assert "Local" in variety_box.options
     assert "Desi" in variety_box.options
+
+
+def test_human_review_diff_for_rejected_and_accepted_batches() -> None:
+    payload = {
+        "assessment": {"raw_assessment": {"defect_severity": "none"}},
+        "q_eff_proposal": {"proposed_q_eff": 0.95},
+    }
+    rejected_row = {
+        "human_review_status": "rejected_mismatch_or_invalid",
+        "human_reviewer_id": "rev-01",
+        "human_reviewed_at": "2026-12-06T09:00:00Z",
+        "human_review_notes": "Image showed wrong crop.",
+        "human_override_used": 1,  # Legacy DB value should still not display as override.
+        "ai_quality_factor": 0.95,
+        "effective_quality_factor": 1.00,
+        "ai_defect_severity": "none",
+    }
+    rej_diff = build_human_review_diff(rejected_row, audit={"ai_assessment_payload": payload})
+    assert rej_diff.ai_proposed_q_eff == pytest.approx(0.95)
+    assert rej_diff.human_effective_q_eff is None
+    assert rej_diff.q_eff_delta is None
+    assert rej_diff.human_override_used is False
+    assert rej_diff.human_defect_severity == "Not approved"
+
+    accepted_row = {
+        "human_review_status": "accepted_unmodified",
+        "human_reviewer_id": "rev-01",
+        "human_reviewed_at": "2026-12-06T09:05:00Z",
+        "human_review_notes": "Matches crate surface.",
+        "human_override_used": 0,
+        "ai_quality_factor": 0.95,
+        "effective_quality_factor": 0.95,
+        "ai_defect_severity": "none",
+    }
+    acc_diff = build_human_review_diff(accepted_row, audit={"ai_assessment_payload": payload})
+    assert acc_diff.ai_proposed_q_eff == pytest.approx(0.95)
+    assert acc_diff.human_effective_q_eff == pytest.approx(0.95)
+    assert acc_diff.q_eff_delta == pytest.approx(0.0)
+    assert acc_diff.human_override_used is False
+
+
+def test_reports_history_masks_unapproved_q_eff_for_rejected_batch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db_path = tmp_path / "rejected_history.db"
+    conn = initialize_database(db_path)
+    try:
+        CropRegistry.seed_defaults(conn)
+        conn.execute(
+            """
+            INSERT INTO harvest_batches (
+                batch_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
+                origin_label, origin_lat, origin_lon, ai_assessment_id,
+                ai_quality_factor, ai_confidence, ai_defect_severity,
+                human_review_status, human_override_used, effective_quality_factor
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'rejected_mismatch_or_invalid', 1, 1.0)
+            """,
+            (
+                "batch-rej-hist-001",
+                "tomato_firm_ripe",
+                "HS-MK-TOMATO-TEST-001",
+                "2026-12-06T08:00:00+05:30",
+                100.0,
+                "Kolar, Karnataka",
+                13.1367,
+                78.1292,
+                "assess-rej-001",
+                0.95,
+                0.92,
+                "none",
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    monkeypatch.setenv("HARVESTSHIELD_DB_PATH", str(db_path))
+    page_path = Path(__file__).resolve().parents[1] / "pages" / "6_Reports_History.py"
+    app = AppTest.from_file(str(page_path), default_timeout=60).run(timeout=60)
+
+    assert not app.exception
+    batch_df = app.dataframe[0].value
+    assert batch_df.loc[0, "Effective quality factor"] == "Not approved (Rejected)"
+    assert any(
+        m.label == "Human effective Q_eff" and m.value == "Not approved"
+        for m in app.metric
+    )
+    assert any("Override used: `No (rejected)`" in c.value for c in app.caption)

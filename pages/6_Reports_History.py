@@ -120,6 +120,16 @@ c3.metric("Recorded outcomes", outcome_count)
 if batches.empty:
     st.info("No registered batches are available yet.")
 else:
+    def _format_effective_q_eff(row: pd.Series) -> str:
+        status = str(row["Human review status"] or "")
+        if status in {"accepted_unmodified", "manually_overridden"}:
+            val = row["Effective quality factor"]
+            return f"{float(val):.2f}" if pd.notna(val) else "N/A"
+        if status == "rejected_mismatch_or_invalid":
+            return "Not approved (Rejected)"
+        return "Pending review"
+
+    batches["Effective quality factor"] = batches.apply(_format_effective_q_eff, axis=1)
     st.subheader("Batch history")
     status_values = ["All"] + sorted(
         str(value) for value in batches["Human review status"].dropna().unique()

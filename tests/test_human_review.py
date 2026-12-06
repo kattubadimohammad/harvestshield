@@ -61,6 +61,7 @@ def test_accept_unmodified_applies_proposal_and_records_reviewer(seeded_conn):
     audit = get_batch_vision_audit(seeded_conn, "review_batch")
     assert audit["human_review_status"] == "accepted_unmodified"
     assert audit["effective_quality_factor"] == pytest.approx(0.82)
+    assert audit["human_override_used"] == 0
     assert audit["human_reviewer_id"] == "reviewer-01"
     assert audit["human_reviewed_at"] == "2026-12-01T12:00:00+00:00"
     assert audit["is_eligible_for_dispatch"] is True
@@ -87,7 +88,9 @@ def test_rejection_records_decision_without_applying_proposed_quality(seeded_con
     )
     audit = get_batch_vision_audit(seeded_conn, "review_batch")
     assert audit["human_review_status"] == "rejected_mismatch_or_invalid"
+    assert audit["ai_quality_factor"] == pytest.approx(0.82)
     assert audit["effective_quality_factor"] == pytest.approx(1.0)
+    assert audit["human_override_used"] == 0
     assert audit["is_eligible_for_dispatch"] is False
     assert audit["dispatch_ineligible_reason"] == "REJECTED_VISION_ASSESSMENT"
 

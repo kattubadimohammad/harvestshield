@@ -197,7 +197,7 @@ def apply_human_vision_review(
             )
 
     review_status = _map_review_decision_to_status(review.decision)
-    override_used = 1 if review.decision != "accept_unmodified" else 0
+    override_used = 1 if review.decision == "manual_override" else 0
 
     with conn:
         if review.decision == "reject_mismatch_or_invalid":

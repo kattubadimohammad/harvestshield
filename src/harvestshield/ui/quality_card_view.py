@@ -80,20 +80,31 @@ def render_human_review_diff(diff: HumanReviewAuditDiff) -> None:
             "AI proposed Q_eff",
             "N/A" if diff.ai_proposed_q_eff is None else f"{diff.ai_proposed_q_eff:.2f}",
         )
+        if diff.review_status == "rejected_mismatch_or_invalid":
+            human_q_display = "Not approved"
+        elif diff.human_effective_q_eff is None:
+            human_q_display = "Pending"
+        else:
+            human_q_display = f"{diff.human_effective_q_eff:.2f}"
         c2.metric(
             "Human effective Q_eff",
-            "N/A" if diff.human_effective_q_eff is None else f"{diff.human_effective_q_eff:.2f}",
+            human_q_display,
             delta=None if diff.q_eff_delta is None else f"{diff.q_eff_delta:+.2f}",
         )
         c3.metric(
             "Defect (AI -> Human)",
             f"{diff.ai_defect_severity} -> {diff.human_defect_severity}",
         )
+        override_label = (
+            "Yes"
+            if diff.human_override_used
+            else ("No (rejected)" if diff.review_status == "rejected_mismatch_or_invalid" else "No")
+        )
         st.caption(
             f"Status: `{diff.review_status}` · "
             f"Reviewer: `{diff.reviewer_id or 'pending'}` · "
             f"Reviewed at (UTC): `{diff.reviewed_at or 'pending'}` · "
-            f"Override used: `{'Yes' if diff.human_override_used else 'No'}`"
+            f"Override used: `{override_label}`"
         )
         if diff.review_notes:
             st.write(f"**Reviewer notes:** {diff.review_notes}")
