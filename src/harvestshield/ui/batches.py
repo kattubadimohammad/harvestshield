@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import sqlite3
 from datetime import datetime
+from typing import Any
 from uuid import uuid4
 
 from pydantic import ValidationError
 
+from harvestshield.db.connection import execute_backend_sql
 from harvestshield.engine.models import BatchInput
 
 
@@ -16,7 +17,7 @@ class BatchRegistrationError(ValueError):
 
 
 def register_batch(
-    conn: sqlite3.Connection,
+    conn: Any,
     *,
     crop_id: str,
     batch_label: str,
@@ -55,15 +56,23 @@ def register_batch(
     except (ValueError, ValidationError) as exc:
         raise BatchRegistrationError(str(exc)) from exc
 
-    conn.execute(
-        """
+    execute_backend_sql(
+        conn,
+        sqlite_sql="""
         INSERT INTO harvest_batches (
             batch_id, crop_id, batch_label, harvest_timestamp,
             initial_weight_kg, origin_label, origin_lat, origin_lon,
             human_review_status, effective_quality_factor
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', ?)
         """,
-        (
+        postgres_sql="""
+        INSERT INTO harvest_batches (
+            batch_id, crop_id, batch_label, harvest_timestamp,
+            initial_weight_kg, origin_label, origin_lat, origin_lon,
+            human_review_status, effective_quality_factor
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'pending_review', %s)
+        """,
+        params=(
             batch.batch_id,
             batch.crop_id,
             clean_label,

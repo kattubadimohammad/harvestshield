@@ -19,10 +19,11 @@ Freshness thresholds (defaults, overridable via AppConfig)
 
 from __future__ import annotations
 
-import sqlite3
 from datetime import date, datetime, time, timezone
+from typing import Any
 from zoneinfo import ZoneInfo
-from typing import Literal
+
+from harvestshield.db.connection import execute_backend_sql, is_postgres_connection
 
 from harvestshield.integrations.market_prices.exceptions import (
     MarketPriceUnavailableError,
@@ -79,7 +80,7 @@ class MandiPriceRepository:
 
     def __init__(
         self,
-        conn: sqlite3.Connection,
+        conn: Any,
         *,
         fresh_ttl_hours: float = 48.0,    # 2 days
         stale_ttl_hours: float = 168.0,   # 7 days
@@ -99,7 +100,45 @@ class MandiPriceRepository:
         fetch_ts = price.fetch_timestamp_utc.astimezone(timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         )
+        params = (
+            price.market_id, price.crop_id, price.variety, price.grade,
+            price.arrival_date_iso, price.min_price_inr_per_kg,
+            price.modal_price_inr_per_kg, price.max_price_inr_per_kg,
+            _SOURCE_TYPE, fetch_ts, price.min_price_inr_per_quintal,
+            price.modal_price_inr_per_quintal, price.max_price_inr_per_quintal,
+            price.price_unit_raw, price.source_name, price.source_identifier,
+            price.source_endpoint,
+        )
         with self._conn:
+            if is_postgres_connection(self._conn):
+                row = self._conn.execute(
+                    """
+                    INSERT INTO mandi_prices (
+                        market_id, crop_id, variety, grade, arrival_date,
+                        min_price_inr_per_kg, modal_price_inr_per_kg,
+                        max_price_inr_per_kg, source_type, fetched_at,
+                        min_price_inr_per_quintal, modal_price_inr_per_quintal,
+                        max_price_inr_per_quintal, price_unit_raw,
+                        source_name, source_identifier, source_endpoint
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (market_id, crop_id, variety, grade, arrival_date, source_type, source_identifier)
+                    DO UPDATE SET
+                        min_price_inr_per_kg = EXCLUDED.min_price_inr_per_kg,
+                        modal_price_inr_per_kg = EXCLUDED.modal_price_inr_per_kg,
+                        max_price_inr_per_kg = EXCLUDED.max_price_inr_per_kg,
+                        fetched_at = EXCLUDED.fetched_at,
+                        min_price_inr_per_quintal = EXCLUDED.min_price_inr_per_quintal,
+                        modal_price_inr_per_quintal = EXCLUDED.modal_price_inr_per_quintal,
+                        max_price_inr_per_quintal = EXCLUDED.max_price_inr_per_quintal,
+                        price_unit_raw = EXCLUDED.price_unit_raw,
+                        source_name = EXCLUDED.source_name,
+                        source_endpoint = EXCLUDED.source_endpoint
+                    RETURNING price_id
+                    """,
+                    params,
+                ).fetchone()
+                return int(row["price_id"]) if row else None
+
             self._conn.execute(
                 """
                 INSERT INTO mandi_prices (
@@ -123,15 +162,7 @@ class MandiPriceRepository:
                     source_name = excluded.source_name,
                     source_endpoint = excluded.source_endpoint
                 """,
-                (
-                    price.market_id, price.crop_id, price.variety, price.grade,
-                    price.arrival_date_iso, price.min_price_inr_per_kg,
-                    price.modal_price_inr_per_kg, price.max_price_inr_per_kg,
-                    _SOURCE_TYPE, fetch_ts, price.min_price_inr_per_quintal,
-                    price.modal_price_inr_per_quintal, price.max_price_inr_per_quintal,
-                    price.price_unit_raw, price.source_name, price.source_identifier,
-                    price.source_endpoint,
-                ),
+                params,
             )
             row = self._conn.execute(
                 """SELECT price_id FROM mandi_prices
@@ -177,10 +208,11 @@ class MandiPriceRepository:
             now_utc = _now_utc()
 
         def _query_for_grade(requested_grade: str):
+            ph = "%s" if is_postgres_connection(self._conn) else "?"
             params: list[object] = [market_id, crop_id, requested_grade, _SOURCE_TYPE]
             variety_clause = ""
             if variety is not None:
-                variety_clause = " AND variety = ?"
+                variety_clause = f" AND variety = {ph}"
                 params.append(variety)
             return self._conn.execute(
                 f"""
@@ -192,10 +224,10 @@ class MandiPriceRepository:
                     max_price_inr_per_quintal, price_unit_raw,
                     source_name, source_identifier, source_endpoint
                 FROM mandi_prices
-                WHERE market_id = ?
-                  AND crop_id = ?
-                  AND grade = ?
-                  AND source_type = ?{variety_clause}
+                WHERE market_id = {ph}
+                  AND crop_id = {ph}
+                  AND grade = {ph}
+                  AND source_type = {ph}{variety_clause}
                 ORDER BY arrival_date DESC, fetched_at DESC
                 LIMIT 2
                 """,
@@ -280,10 +312,11 @@ class MandiPriceRepository:
         """List the latest stored observation per (market_id, variety, grade) for a crop."""
         if now_utc is None:
             now_utc = _now_utc()
+        ph = "%s" if is_postgres_connection(self._conn) else "?"
         params: list[object] = [crop_id, _SOURCE_TYPE]
         market_clause = ""
         if market_ids:
-            placeholders = ", ".join("?" for _ in market_ids)
+            placeholders = ", ".join(ph for _ in market_ids)
             market_clause = f" AND p.market_id IN ({placeholders})"
             params.extend(market_ids)
         rows = self._conn.execute(
@@ -303,8 +336,8 @@ class MandiPriceRepository:
                 p.fetched_at
             FROM mandi_prices p
             JOIN market_locations m ON m.market_id = p.market_id
-            WHERE p.crop_id = ?
-              AND p.source_type = ?
+            WHERE p.crop_id = {ph}
+              AND p.source_type = {ph}
               AND m.is_verified = 1{market_clause}
             ORDER BY p.arrival_date DESC, p.fetched_at DESC, m.market_name ASC, p.variety ASC
             """,

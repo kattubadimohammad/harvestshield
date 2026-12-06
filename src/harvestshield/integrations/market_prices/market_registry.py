@@ -7,8 +7,9 @@ surveyed gate coordinates; consumers must treat route distances as estimates.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import sqlite3
-from typing import Protocol
+from typing import Any, Protocol
+
+from harvestshield.db.connection import execute_backend_sql
 
 
 class MarketCatalogueClient(Protocol):
@@ -43,7 +44,7 @@ KOLAR_APMC = {
 
 
 def verify_and_register_market(
-    conn: sqlite3.Connection,
+    conn: Any,
     client: MarketCatalogueClient,
     *,
     market_id: str,
@@ -89,12 +90,17 @@ def verify_and_register_market(
             f"AGMARKNET catalogue identity did not match {clean_market_name} ({clean_district}, {clean_state})."
         )
 
-    existing = conn.execute(
-        """
+    existing = execute_backend_sql(
+        conn,
+        sqlite_sql="""
         SELECT market_id FROM market_locations
         WHERE agmarknet_market_name = ? AND district = ? AND state = ?
         """,
-        (
+        postgres_sql="""
+        SELECT market_id FROM market_locations
+        WHERE agmarknet_market_name = %s AND district = %s AND state = %s
+        """,
+        params=(
             str(getattr(resolved, "market_name")),
             clean_district,
             clean_state,
@@ -103,26 +109,40 @@ def verify_and_register_market(
     if existing is not None:
         # Reuse the existing logical market row so the table's natural unique
         # key is respected and any previously curated coordinates are retained.
-        conn.execute(
-            """
+        execute_backend_sql(
+            conn,
+            sqlite_sql="""
             UPDATE market_locations
             SET is_verified = 1
             WHERE market_id = ?
             """,
-            (existing["market_id"],),
+            postgres_sql="""
+            UPDATE market_locations
+            SET is_verified = 1
+            WHERE market_id = %s
+            """,
+            params=(existing["market_id"],),
         )
         local_market_id = str(existing["market_id"])
         created = False
     else:
-        conn.execute(
-            """
+        execute_backend_sql(
+            conn,
+            sqlite_sql="""
             INSERT INTO market_locations (
                 market_id, market_name, agmarknet_market_name, district, state,
                 latitude, longitude, default_commission_pct, default_cess_pct,
                 is_verified
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
             """,
-            (
+            postgres_sql="""
+            INSERT INTO market_locations (
+                market_id, market_name, agmarknet_market_name, district, state,
+                latitude, longitude, default_commission_pct, default_cess_pct,
+                is_verified
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 1)
+            """,
+            params=(
                 clean_market_id,
                 clean_market_name,
                 str(getattr(resolved, "market_name")),
@@ -148,7 +168,7 @@ def verify_and_register_market(
 
 
 def verify_and_configure_kolar_market(
-    conn: sqlite3.Connection,
+    conn: Any,
     client: MarketCatalogueClient,
 ) -> MarketBootstrapResult:
     """Resolve Kolar APMC against the live AGMARKNET catalogue, then upsert it."""

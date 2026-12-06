@@ -20,8 +20,10 @@ in its audit snapshot.
 
 from __future__ import annotations
 
-import sqlite3
 from datetime import datetime
+from typing import Any
+
+from harvestshield.db.connection import execute_backend_sql
 
 from harvestshield.integrations.market_prices.agmarknet_v2_client import (
     AGMARKNET_V2_SOURCE_NAME,
@@ -59,7 +61,7 @@ class MandiPriceService:
 
     def __init__(
         self,
-        conn: sqlite3.Connection,
+        conn: Any,
         *,
         client: DataGovMandiClient | None = None,
         agmarknet_v2_client: AgmarknetV2Client | None = None,
@@ -168,15 +170,23 @@ class MandiPriceService:
             market_id=market_id, crop_id=crop_id, grade=grade,
             variety=variety, now_utc=now_utc
         )
-        market = self._conn.execute(
-            """
+        market = execute_backend_sql(
+            self._conn,
+            sqlite_sql="""
             SELECT market_id, market_name, latitude, longitude,
                    default_commission_pct, default_cess_pct, is_verified,
                    state, district, agmarknet_market_name
             FROM market_locations
             WHERE market_id = ?
             """,
-            (market_id,),
+            postgres_sql="""
+            SELECT market_id, market_name, latitude, longitude,
+                   default_commission_pct, default_cess_pct, is_verified,
+                   state, district, agmarknet_market_name
+            FROM market_locations
+            WHERE market_id = %s
+            """,
+            params=(market_id,),
         ).fetchone()
         if market is None or not market["is_verified"]:
             raise MarketPriceUnavailableError(
@@ -231,12 +241,17 @@ class MandiPriceService:
         commodity_names = CROP_TO_AGMARKNET_COMMODITIES.get(crop_id, [])
         if not commodity_names:
             return []
-        market = self._conn.execute(
-            """
+        market = execute_backend_sql(
+            self._conn,
+            sqlite_sql="""
             SELECT state, district, agmarknet_market_name, is_verified
             FROM market_locations WHERE market_id = ?
             """,
-            (market_id,),
+            postgres_sql="""
+            SELECT state, district, agmarknet_market_name, is_verified
+            FROM market_locations WHERE market_id = %s
+            """,
+            params=(market_id,),
         ).fetchone()
         if market is None or not market["is_verified"]:
             raise MarketPriceUnavailableError(
@@ -352,13 +367,19 @@ class MandiPriceService:
         # A database market_id is a trusted mapping only when its registry row
         # is verified. Never attach a broad API result set to one market_id.
         if market_id is not None:
-            market = self._conn.execute(
-                """
+            market = execute_backend_sql(
+                self._conn,
+                sqlite_sql="""
                 SELECT state, district, agmarknet_market_name, is_verified
                 FROM market_locations
                 WHERE market_id = ?
                 """,
-                (market_id,),
+                postgres_sql="""
+                SELECT state, district, agmarknet_market_name, is_verified
+                FROM market_locations
+                WHERE market_id = %s
+                """,
+                params=(market_id,),
             ).fetchone()
             if market is None or not market["is_verified"]:
                 raise MarketPriceUnavailableError(

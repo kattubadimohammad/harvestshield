@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import sqlite3
 from datetime import datetime, timezone
+from typing import Any
 
+from harvestshield.db.connection import execute_backend_sql
 from harvestshield.engine.models import WeatherSegment
 from harvestshield.integrations.weather.exceptions import (
     IncompleteWeatherDataError,
@@ -45,12 +46,12 @@ def _round_coord(val: float) -> float:
 
 
 def save_weather_observations(
-    conn: sqlite3.Connection,
+    conn: Any,
     fetch_result: WeatherFetchResult,
     *,
     batch_id: str | None = None,
 ) -> int:
-    """Persist validated hourly weather observations into SQLite weather_observations."""
+    """Persist validated hourly weather observations into weather_observations."""
     lat = _round_coord(fetch_result.origin_latitude)
     lon = _round_coord(fetch_result.origin_longitude)
     fetched_iso = _to_iso_z(fetch_result.fetched_at)
@@ -59,8 +60,9 @@ def save_weather_observations(
     with conn:
         for obs in fetch_result.observations:
             hour_iso = _to_iso_z(obs.forecast_hour_utc)
-            conn.execute(
-                """
+            execute_backend_sql(
+                conn,
+                sqlite_sql="""
                 INSERT INTO weather_observations (
                     batch_id, latitude, longitude, forecast_hour_utc,
                     temperature_2m_c, relative_humidity_pct, weather_source_mode, fetched_at
@@ -72,7 +74,19 @@ def save_weather_observations(
                     relative_humidity_pct = excluded.relative_humidity_pct,
                     fetched_at = excluded.fetched_at
                 """,
-                (
+                postgres_sql="""
+                INSERT INTO weather_observations (
+                    batch_id, latitude, longitude, forecast_hour_utc,
+                    temperature_2m_c, relative_humidity_pct, weather_source_mode, fetched_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT(latitude, longitude, forecast_hour_utc, weather_source_mode)
+                DO UPDATE SET
+                    batch_id = COALESCE(EXCLUDED.batch_id, weather_observations.batch_id),
+                    temperature_2m_c = EXCLUDED.temperature_2m_c,
+                    relative_humidity_pct = EXCLUDED.relative_humidity_pct,
+                    fetched_at = EXCLUDED.fetched_at
+                """,
+                params=(
                     batch_id,
                     lat,
                     lon,
@@ -88,7 +102,7 @@ def save_weather_observations(
 
 
 def load_cached_weather(
-    conn: sqlite3.Connection,
+    conn: Any,
     *,
     latitude: float,
     longitude: float,
@@ -108,8 +122,9 @@ def load_cached_weather(
     lat = _round_coord(latitude)
     lon = _round_coord(longitude)
 
-    rows = conn.execute(
-        """
+    rows = execute_backend_sql(
+        conn,
+        sqlite_sql="""
         SELECT forecast_hour_utc, temperature_2m_c, relative_humidity_pct,
                weather_source_mode, fetched_at
         FROM weather_observations
@@ -118,7 +133,16 @@ def load_cached_weather(
           AND weather_source_mode IN ('api_observed_forecast', 'cached_api_snapshot')
         ORDER BY forecast_hour_utc ASC, fetched_at DESC
         """,
-        (lat, lon),
+        postgres_sql="""
+        SELECT forecast_hour_utc, temperature_2m_c, relative_humidity_pct,
+               weather_source_mode, fetched_at
+        FROM weather_observations
+        WHERE latitude = %s
+          AND longitude = %s
+          AND weather_source_mode IN ('api_observed_forecast', 'cached_api_snapshot')
+        ORDER BY forecast_hour_utc ASC, fetched_at DESC
+        """,
+        params=(lat, lon),
     ).fetchall()
 
     if not rows:

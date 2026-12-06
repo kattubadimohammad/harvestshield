@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import math
-import sqlite3
+from typing import Any
 
+from harvestshield.db.connection import execute_backend_sql, is_postgres_connection
 from harvestshield.engine.models import BatchInput, DefectSeverity
 from harvestshield.integrations.vision.models import (
     HumanQualityReview,
@@ -29,7 +30,7 @@ def _map_review_decision_to_status(decision: str) -> HumanReviewStatus:
 
 
 def save_batch_with_vision_assessment(
-    conn: sqlite3.Connection,
+    conn: Any,
     *,
     batch_id: str,
     batch_label: str,
@@ -80,9 +81,11 @@ def save_batch_with_vision_assessment(
         "q_eff_proposal": proposal.model_dump(),
     }
 
+    ph = "%s" if is_postgres_connection(conn) else "?"
+    placeholders = ", ".join([ph] * 27)
     with conn:
         conn.execute(
-            """
+            f"""
             INSERT INTO harvest_batches (
                 batch_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
                 origin_label, origin_lat, origin_lon,
@@ -93,17 +96,7 @@ def save_batch_with_vision_assessment(
                 ai_uncertainty_flags_json, ai_assessment_json,
                 human_review_status, human_reviewer_id, human_review_notes,
                 human_reviewed_at, human_override_used, effective_quality_factor
-            ) VALUES (
-                ?, ?, ?, ?, ?,
-                ?, ?, ?,
-                ?, ?,
-                ?, ?, ?, ?,
-                ?, ?, ?,
-                ?, ?,
-                ?, ?,
-                ?, ?, ?,
-                ?, ?, ?
-            )
+            ) VALUES ({placeholders})
             """,
             (
                 batch_id,
@@ -138,19 +131,25 @@ def save_batch_with_vision_assessment(
 
 
 def apply_human_vision_review(
-    conn: sqlite3.Connection,
+    conn: Any,
     *,
     batch_id: str,
     review: HumanQualityReview,
 ) -> None:
     """Record human review decision on an existing batch while enforcing safety invariants."""
-    existing = conn.execute(
-        """
+    existing = execute_backend_sql(
+        conn,
+        sqlite_sql="""
         SELECT ai_quality_factor, ai_defect_severity, ai_assessment_json, human_review_status
         FROM harvest_batches
         WHERE batch_id = ?
         """,
-        (batch_id,),
+        postgres_sql="""
+        SELECT ai_quality_factor, ai_defect_severity, ai_assessment_json, human_review_status
+        FROM harvest_batches
+        WHERE batch_id = %s
+        """,
+        params=(batch_id,),
     ).fetchone()
     if existing is None:
         raise KeyError(f"Batch not found: {batch_id!r}")
@@ -202,8 +201,9 @@ def apply_human_vision_review(
     with conn:
         if review.decision == "reject_mismatch_or_invalid":
             # Preserve rejection status and reviewer audit trail WITHOUT overwriting Q_eff/defect.
-            cursor = conn.execute(
-                """
+            cursor = execute_backend_sql(
+                conn,
+                sqlite_sql="""
                 UPDATE harvest_batches
                 SET human_review_status = ?,
                     human_reviewer_id = ?,
@@ -212,7 +212,16 @@ def apply_human_vision_review(
                     human_override_used = ?
                 WHERE batch_id = ? AND human_review_status = 'pending_review' AND ai_assessment_id IS NOT NULL
                 """,
-                (
+                postgres_sql="""
+                UPDATE harvest_batches
+                SET human_review_status = %s,
+                    human_reviewer_id = %s,
+                    human_review_notes = %s,
+                    human_reviewed_at = %s,
+                    human_override_used = %s
+                WHERE batch_id = %s AND human_review_status = 'pending_review' AND ai_assessment_id IS NOT NULL
+                """,
+                params=(
                     review_status,
                     review.reviewer_id,
                     review.notes,
@@ -222,8 +231,9 @@ def apply_human_vision_review(
                 ),
             )
         else:
-            cursor = conn.execute(
-                """
+            cursor = execute_backend_sql(
+                conn,
+                sqlite_sql="""
                 UPDATE harvest_batches
                 SET human_review_status = ?,
                     human_reviewer_id = ?,
@@ -234,7 +244,18 @@ def apply_human_vision_review(
                     ai_defect_severity = ?
                 WHERE batch_id = ? AND human_review_status = 'pending_review' AND ai_assessment_id IS NOT NULL
                 """,
-                (
+                postgres_sql="""
+                UPDATE harvest_batches
+                SET human_review_status = %s,
+                    human_reviewer_id = %s,
+                    human_review_notes = %s,
+                    human_reviewed_at = %s,
+                    human_override_used = %s,
+                    effective_quality_factor = %s,
+                    ai_defect_severity = %s
+                WHERE batch_id = %s AND human_review_status = 'pending_review' AND ai_assessment_id IS NOT NULL
+                """,
+                params=(
                     review_status,
                     review.reviewer_id,
                     review.notes,
@@ -248,10 +269,11 @@ def apply_human_vision_review(
         if cursor.rowcount != 1:
             raise ValueError("Review was not saved because the batch is no longer pending review.")
 
-def get_batch_vision_audit(conn: sqlite3.Connection, batch_id: str) -> dict[str, object]:
+def get_batch_vision_audit(conn: Any, batch_id: str) -> dict[str, object]:
     """Retrieve stored vision assessment, review audit fields, and dispatch eligibility."""
-    row = conn.execute(
-        """
+    row = execute_backend_sql(
+        conn,
+        sqlite_sql="""
         SELECT batch_id, crop_id, initial_weight_kg, origin_lat, origin_lon,
                image_sha256, image_reference,
                ai_assessment_id, ai_identified_crop, ai_model_name, ai_model_version,
@@ -263,7 +285,19 @@ def get_batch_vision_audit(conn: sqlite3.Connection, batch_id: str) -> dict[str,
         FROM harvest_batches
         WHERE batch_id = ?
         """,
-        (batch_id,),
+        postgres_sql="""
+        SELECT batch_id, crop_id, initial_weight_kg, origin_lat, origin_lon,
+               image_sha256, image_reference,
+               ai_assessment_id, ai_identified_crop, ai_model_name, ai_model_version,
+               ai_assessed_at, ai_ripeness_stage, ai_defect_severity,
+               ai_quality_factor, ai_confidence, ai_uncertainty_flags_json,
+               ai_assessment_json, human_review_status, human_reviewer_id,
+               human_review_notes, human_reviewed_at, human_override_used,
+               effective_quality_factor
+        FROM harvest_batches
+        WHERE batch_id = %s
+        """,
+        params=(batch_id,),
     ).fetchone()
     if row is None:
         raise KeyError(f"Batch not found: {batch_id!r}")
