@@ -44,6 +44,10 @@ _DEFAULT_HEADERS = {
     ),
 }
 _DATE_KEY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_UNAVAILABLE_TOKENS = frozenset({"", "nr", "na", "n/a", "null", "-", "none"})
+_SUPPORTED_UNIT_DIVISORS: dict[str, float] = {
+    "rs./quintal": 100.0,
+}
 
 
 @dataclass(frozen=True)
@@ -108,6 +112,7 @@ class AgmarknetV2Client:
         self.session = session or requests.Session()
         self.sleep_fn = sleep_fn
         self.session.headers.update(_DEFAULT_HEADERS)
+        self.last_fetch_notes: list[str] = []
 
     def _get_json(self, path: str, *, params: dict[str, Any] | None = None) -> dict:
         url = urljoin(self.base_url, path)
@@ -276,19 +281,40 @@ class AgmarknetV2Client:
                 "AGMARKNET price endpoint data must be a list."
             )
 
+        self.last_fetch_notes = []
         observations: list[AgmarknetV2PriceObservation] = []
         for row_index, row in enumerate(records):
             if not isinstance(row, dict):
                 raise MarketPriceValidationError(
                     f"AGMARKNET price row {row_index} is not an object."
                 )
-            unit = str(row.get("unitOfPrice", "")).strip()
-            if unit != AGMARKNET_V2_PRICE_UNIT:
+            variety = str(row.get("variety", "")).strip()
+            raw_unit = row.get("unitOfPrice")
+            unit = str(raw_unit).strip() if raw_unit is not None else ""
+            unit_key = unit.casefold()
+            if raw_unit is None or unit_key in _UNAVAILABLE_TOKENS:
+                has_numeric = any(
+                    _DATE_KEY.fullmatch(str(k))
+                    and v is not None
+                    and str(v).strip().casefold() not in _UNAVAILABLE_TOKENS
+                    for k, v in row.items()
+                )
+                reason = (
+                    f"Skipped row {row_index} (variety={variety or 'unknown'!r}): "
+                    f"price unit is unavailable/ambiguous ({unit or 'missing'!r}); "
+                    "refusing to assume Rs./Quintal."
+                    if has_numeric
+                    else f"Skipped row {row_index} (variety={variety or 'unknown'!r}): "
+                    f"AGMARKNET reported unitOfPrice={unit or 'missing'!r} with no reported prices."
+                )
+                self.last_fetch_notes.append(reason)
+                continue
+            divisor = _SUPPORTED_UNIT_DIVISORS.get(unit_key)
+            if divisor is None:
                 raise MarketPriceValidationError(
-                    f"Unsupported or missing AGMARKNET price unit {unit!r}; "
+                    f"Unsupported AGMARKNET price unit {unit!r}; "
                     f"expected {AGMARKNET_V2_PRICE_UNIT!r}."
                 )
-            variety = str(row.get("variety", "")).strip()
             if not variety:
                 raise MarketPriceValidationError(
                     f"AGMARKNET price row {row_index} is missing variety."
@@ -302,9 +328,7 @@ class AgmarknetV2Client:
                     raise MarketPriceValidationError(
                         f"Invalid date column {key!r} in AGMARKNET response."
                     ) from exc
-                if raw_value is None or str(raw_value).strip().casefold() in {
-                    "", "nr", "na", "n/a", "null", "-", "none"
-                }:
+                if raw_value is None or str(raw_value).strip().casefold() in _UNAVAILABLE_TOKENS:
                     continue
                 try:
                     price_quintal = float(raw_value)
@@ -325,7 +349,7 @@ class AgmarknetV2Client:
                         variety=variety,
                         arrival_date=observation_date,
                         modal_price_inr_per_quintal=price_quintal,
-                        modal_price_inr_per_kg=price_quintal / 100.0,
+                        modal_price_inr_per_kg=price_quintal / divisor,
                         price_unit_raw=unit,
                     )
                 )

@@ -178,3 +178,71 @@ def test_malformed_filter_envelope_is_rejected():
     client = _client(session)
     with pytest.raises(MarketPriceValidationError):
         client.fetch_filter_catalogue()
+
+
+def test_hubballi_nr_unit_skips_safely_with_explanation():
+    hubballi_catalogue = {
+        "status": True,
+        "data": {
+            "cmdt_data": [{"cmdt_id": 65, "cmdt_name": "Tomato"}],
+            "state_data": [{"state_id": 16, "state_name": "Karnataka"}],
+            "district_data": [{"id": 252, "district_name": "Dharwad"}],
+            "market_data": [{
+                "id": 108, "mkt_name": "APMC Hubballi",
+                "state_id": 16, "district_id": 252,
+            }],
+        },
+    }
+    hubballi_prices = {
+        "success": True,
+        "data": [{
+            "variety": "Unknown",
+            "2026-12-04": "NR",
+            "2026-12-03": "NR",
+            "unitOfPrice": "NR",
+        }],
+    }
+    session = MagicMock()
+    session.get.side_effect = [_response(hubballi_catalogue), _response(hubballi_prices)]
+    client = _client(session)
+
+    observations = client.fetch_last_week_prices(
+        state_name="Karnataka",
+        market_name="APMC Hubballi",
+        commodity_name="Tomato",
+    )
+
+    assert observations == []
+    assert len(client.last_fetch_notes) == 1
+    assert "unitOfPrice='NR'" in client.last_fetch_notes[0]
+
+
+def test_missing_or_nr_unit_with_numeric_value_never_assumes_quintal():
+    payload = {
+        "success": True,
+        "data": [
+            {
+                "variety": "Local",
+                "2026-12-04": 1200.0,
+                # unitOfPrice omitted entirely
+            },
+            {
+                "variety": "Hybrid",
+                "2026-12-04": 1500.0,
+                "unitOfPrice": "NR",
+            },
+        ],
+    }
+    session = MagicMock()
+    session.get.side_effect = [_response(_catalogue()), _response(payload)]
+    client = _client(session)
+
+    observations = client.fetch_last_week_prices(
+        state_name="Karnataka",
+        market_name="Kolar APMC",
+        commodity_name="Tomato",
+    )
+
+    assert observations == []
+    assert len(client.last_fetch_notes) == 2
+    assert all("refusing to assume Rs./Quintal" in note for note in client.last_fetch_notes)

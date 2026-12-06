@@ -177,9 +177,10 @@ else:
         price_conn = None
         try:
             price_conn = initialize_database(config.db_path)
+            ag_client = AgmarknetV2Client()
             service = MandiPriceService(
                 price_conn,
-                agmarknet_v2_client=AgmarknetV2Client(),
+                agmarknet_v2_client=ag_client,
                 fresh_ttl_hours=config.price_fresh_ttl_days * 24,
                 stale_ttl_hours=config.price_stale_ttl_days * 24,
             )
@@ -192,6 +193,8 @@ else:
                     "AGMARKNET returned no usable numeric observations for this crop and market. "
                     "No price has been imputed."
                 )
+                for note in ag_client.last_fetch_notes:
+                    st.caption(note)
             else:
                 st.success(f"Retrieved and saved {len(prices)} source observation(s).")
                 st.caption(
@@ -221,9 +224,10 @@ else:
         all_conn = None
         try:
             all_conn = initialize_database(config.db_path)
+            ag_client = AgmarknetV2Client()
             service = MandiPriceService(
                 all_conn,
-                agmarknet_v2_client=AgmarknetV2Client(),
+                agmarknet_v2_client=ag_client,
                 fresh_ttl_hours=config.price_fresh_ttl_days * 24,
                 stale_ttl_hours=config.price_stale_ttl_days * 24,
             )
@@ -235,7 +239,11 @@ else:
                         market_id=m_row["market_id"],
                     )
                     total_saved += len(fetched)
-                    st.write(f"• {m_row['market_name']}: {len(fetched)} observation(s) saved.")
+                    if fetched:
+                        st.write(f"• {m_row['market_name']}: {len(fetched)} observation(s) saved.")
+                    else:
+                        detail = "; ".join(ag_client.last_fetch_notes) or "no usable prices reported"
+                        st.info(f"• {m_row['market_name']}: 0 observations saved ({detail}).")
                 except MarketPriceError as exc:
                     st.warning(f"• {m_row['market_name']}: unavailable ({exc})")
             if total_saved:
