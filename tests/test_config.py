@@ -62,3 +62,19 @@ def test_config_default_gemini_attributes_present(monkeypatch: pytest.MonkeyPatc
     assert cfg.gemini_model_name == "gemini-3.8-flash"
     assert cfg.gemini_fallback_models == ("gemini-3.6-flash", "gemini-3.5-flash-lite")
     assert cfg.to_safe_summary()["gemini_model_name"] == "gemini-3.8-flash"
+
+
+def test_config_database_url_masking_and_backend_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    secret_url = "postgresql://postgres.proj:super-secret-pw@aws-0-ap-south-1.pooler.supabase.com:5432/postgres?sslmode=require"
+    monkeypatch.setenv("HARVESTSHIELD_DATABASE_URL", secret_url)
+
+    cfg = AppConfig.from_env()
+
+    assert cfg.database_backend == "postgresql"
+    assert cfg.database_url == secret_url
+    assert "super-secret-pw" not in repr(cfg)
+    summary = cfg.to_safe_summary()
+    assert summary["database_backend"] == "postgresql"
+    assert summary["database_url_configured"] is True
+    assert "super-secret-pw" not in str(summary)
+    assert "pooler.supabase.com" not in str(summary)

@@ -51,14 +51,32 @@ class AppConfig:
     gemini_fallback_models: tuple[str, ...] = ("gemini-3.6-flash", "gemini-3.5-flash-lite")
     gemini_api_key: str | None = field(default=None, repr=False)
     data_gov_in_api_key: str | None = field(default=None, repr=False)
+    database_url: str | None = field(default=None, repr=False)
+
+    @property
+    def database_backend(self) -> str:
+        """Return active persistence backend ('postgresql' or 'sqlite')."""
+        return "postgresql" if self.database_url else "sqlite"
 
     @classmethod
-    def from_env(cls, *, db_path_override: Path | str | None = None) -> AppConfig:
+    def from_env(
+        cls,
+        *,
+        db_path_override: Path | str | None = None,
+        database_url_override: str | None = None,
+    ) -> AppConfig:
         """Load configuration from environment variables without mutating global state."""
         raw_db = db_path_override or os.environ.get("HARVESTSHIELD_DB_PATH")
         resolved_db = Path(raw_db) if raw_db else DEFAULT_DB_PATH
         if not resolved_db.is_absolute() and str(resolved_db) != ":memory:":
             resolved_db = PROJECT_ROOT / resolved_db
+
+        raw_db_url = (
+            database_url_override
+            if database_url_override is not None
+            else os.environ.get("HARVESTSHIELD_DATABASE_URL", "")
+        )
+        database_url = raw_db_url.strip() or None
 
         gemini_key = os.environ.get("GEMINI_API_KEY", "").strip() or None
         data_gov_key = os.environ.get("DATA_GOV_IN_API_KEY", "").strip() or None
@@ -109,12 +127,15 @@ class AppConfig:
             gemini_fallback_models=gemini_fallbacks,
             gemini_api_key=gemini_key,
             data_gov_in_api_key=data_gov_key,
+            database_url=database_url,
         )
 
     def to_safe_summary(self) -> dict[str, object]:
         """Return non-secret diagnostic configuration metadata for UI display."""
         return {
             "env": self.env,
+            "database_backend": self.database_backend,
+            "database_url_configured": self.database_url is not None,
             "db_path": str(self.db_path),
             "cold_hub_capacity_ttl_hours": self.cold_hub_capacity_ttl_hours,
             "default_road_tortuosity_factor": self.default_road_tortuosity_factor,

@@ -593,3 +593,32 @@ def initialize_database(db_path: Path | str) -> sqlite3.Connection:
     migrate_database(conn)
     conn.commit()
     return conn
+
+
+def initialize_database_for_config(config: object) -> object:
+    """Initialize SQLite or PostgreSQL using AppConfig without importing Streamlit."""
+    from harvestshield.db.connection import open_postgres_connection, open_sqlite_connection
+    from harvestshield.db.postgres_schema import apply_postgres_migrations
+
+    database_url = getattr(config, "database_url", None)
+    if database_url:
+        conn = open_postgres_connection(str(database_url))
+        try:
+            apply_postgres_migrations(conn)
+        except Exception:
+            conn.close()
+            raise
+        return conn
+
+    db_path = getattr(config, "db_path", None)
+    if db_path is None:
+        raise ValueError("AppConfig must provide db_path when database_url is unset.")
+    conn = open_sqlite_connection(db_path)
+    try:
+        conn.executescript(SCHEMA_SQL)
+        migrate_database(conn.raw_connection)
+        conn.commit()
+    except Exception:
+        conn.close()
+        raise
+    return conn
