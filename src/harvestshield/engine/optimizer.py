@@ -6,8 +6,10 @@ import json
 import sqlite3
 import uuid
 from datetime import datetime, timezone
+from typing import Any
 
 from harvestshield import ENGINE_VERSION
+from harvestshield.db.connection import insert_returning_id_any
 from harvestshield.domain.provenance import (
     CropParameterInput,
     CropProfileInput,
@@ -446,21 +448,11 @@ def run_dispatch_optimization(
     )
 
 
-def save_recommendation_run(conn: sqlite3.Connection, run_result: DispatchRunResult) -> list[int]:
-    """Persist all ranked and blocked options for an optimization run to SQLite."""
+def save_recommendation_run(conn: Any, run_result: DispatchRunResult) -> list[int]:
+    """Persist all ranked and blocked options for an optimization run to SQLite or PostgreSQL."""
     inserted_ids: list[int] = []
     all_options = list(run_result.ranked_feasible_options) + list(run_result.blocked_options)
-
-    with conn:
-        for opt in all_options:
-            exception_json = (
-                json.dumps(opt.human_exception_audit, sort_keys=True)
-                if opt.human_exception_audit is not None
-                else None
-            )
-            cursor = conn.execute(
-                """
-                INSERT INTO dispatch_recommendations (
+    insert_cols = """(
                     run_id, batch_id, crop_param_id, strategy_type, target_market_id,
                     cold_facility_id, hold_hours, est_transit_hours, transit_time_source,
                     est_road_distance_km, distance_basis,
@@ -478,27 +470,22 @@ def save_recommendation_run(conn: sqlite3.Connection, run_result: DispatchRunRes
                     chilling_exposure_hours, freezing_exposure_hours,
                     q10_interval_status, q10_low_temp_mode, q10_high_temp_mode,
                     engine_version, input_snapshot_json
-                ) VALUES (
-                    ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?,
-                    ?, ?,
-                    ?, ?, ?, ?,
-                    ?, ?,
-                    ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?, ?,
-                    ?, ?,
-                    ?, ?,
-                    ?, ?, ?,
-                    ?, ?,
-                    ?, ?,
-                    ?, ?, ?,
-                    ?, ?
-                )
-                """,
-                (
+                )"""
+    sqlite_placeholders = ", ".join(["?"] * 48)
+    pg_placeholders = ", ".join(["%s"] * 48)
+
+    with conn:
+        for opt in all_options:
+            exception_json = (
+                json.dumps(opt.human_exception_audit, sort_keys=True)
+                if opt.human_exception_audit is not None
+                else None
+            )
+            rec_id = insert_returning_id_any(
+                conn,
+                sqlite_sql=f"INSERT INTO dispatch_recommendations {insert_cols} VALUES ({sqlite_placeholders})",
+                postgres_sql=f"INSERT INTO dispatch_recommendations {insert_cols} VALUES ({pg_placeholders}) RETURNING rec_id",
+                params=(
                     run_result.run_id,
                     run_result.batch_id,
                     run_result.crop_param_id,
@@ -549,6 +536,5 @@ def save_recommendation_run(conn: sqlite3.Connection, run_result: DispatchRunRes
                     run_result.input_snapshot_json,
                 ),
             )
-            assert cursor.lastrowid is not None
-            inserted_ids.append(int(cursor.lastrowid))
+            inserted_ids.append(rec_id)
     return inserted_ids

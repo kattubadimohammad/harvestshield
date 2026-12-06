@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
+from harvestshield.db.connection import (
+    execute_backend_sql,
+    insert_returning_id_any,
+)
 from harvestshield.domain.provenance import (
     CropParameterInput,
     CropProfileInput,
@@ -217,7 +223,7 @@ class CropRegistryEntry:
     requires_manual_threshold_review: bool
 
 
-def _row_to_profile(row: sqlite3.Row) -> CropProfileInput:
+def _row_to_profile(row: Any) -> CropProfileInput:
     return CropProfileInput(
         crop_id=row["crop_id"],
         common_name=row["common_name"],
@@ -230,7 +236,7 @@ def _row_to_profile(row: sqlite3.Row) -> CropProfileInput:
     )
 
 
-def _row_to_params(row: sqlite3.Row) -> CropParameterInput:
+def _row_to_params(row: Any) -> CropParameterInput:
     return CropParameterInput(
         crop_id=row["crop_id"],
         param_version=row["param_version"],
@@ -272,9 +278,10 @@ class CropRegistry:
     """Repository and version manager for crop profiles and deterioration parameters."""
 
     @staticmethod
-    def upsert_crop_profile(conn: sqlite3.Connection, profile: CropProfileInput) -> None:
-        conn.execute(
-            """
+    def upsert_crop_profile(conn: Any, profile: CropProfileInput) -> None:
+        execute_backend_sql(
+            conn,
+            sqlite_sql="""
             INSERT INTO crop_profiles (
                 crop_id, common_name, agmarknet_commodity_name, category,
                 ethylene_profile, default_packaging_type, default_pack_cost_per_kg,
@@ -289,7 +296,22 @@ class CropRegistry:
                 default_pack_cost_per_kg = excluded.default_pack_cost_per_kg,
                 co2e_kg_per_kg_lost = excluded.co2e_kg_per_kg_lost
             """,
-            (
+            postgres_sql="""
+            INSERT INTO crop_profiles (
+                crop_id, common_name, agmarknet_commodity_name, category,
+                ethylene_profile, default_packaging_type, default_pack_cost_per_kg,
+                co2e_kg_per_kg_lost
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT(crop_id) DO UPDATE SET
+                common_name = EXCLUDED.common_name,
+                agmarknet_commodity_name = EXCLUDED.agmarknet_commodity_name,
+                category = EXCLUDED.category,
+                ethylene_profile = EXCLUDED.ethylene_profile,
+                default_packaging_type = EXCLUDED.default_packaging_type,
+                default_pack_cost_per_kg = EXCLUDED.default_pack_cost_per_kg,
+                co2e_kg_per_kg_lost = EXCLUDED.co2e_kg_per_kg_lost
+            """,
+            params=(
                 profile.crop_id,
                 profile.common_name,
                 profile.agmarknet_commodity_name,
@@ -304,26 +326,12 @@ class CropRegistry:
 
     @staticmethod
     def register_parameter_version(
-        conn: sqlite3.Connection,
+        conn: Any,
         params: CropParameterInput,
     ) -> int:
         """Validate provenance and insert a versioned crop parameter row."""
         validated = CropParameterInput.model_validate(params)
-        with conn:
-            if validated.is_active:
-                conn.execute(
-                    """
-                    UPDATE crop_deterioration_parameters
-                    SET is_active = 0,
-                        effective_to = COALESCE(effective_to, ?)
-                    WHERE crop_id = ? AND is_active = 1
-                    """,
-                    (validated.effective_from, validated.crop_id),
-                )
-
-            cursor = conn.execute(
-                """
-                INSERT INTO crop_deterioration_parameters (
+        insert_cols = """(
                     crop_id, param_version, effective_from, effective_to, is_active,
                     ref_temp_c, baseline_shelf_life_hours, q10_coefficient,
                     q10_interval_min_c, q10_interval_max_c,
@@ -335,21 +343,33 @@ class CropRegistry:
                     source_title, source_organization_author, source_publication_version,
                     source_url, source_page_or_table, source_commodity_name,
                     source_temp_interval_c, reviewed_at
-                ) VALUES (
-                    ?, ?, ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?,
-                    ?, ?,
-                    ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?
+                )"""
+        sqlite_placeholders = ", ".join(["?"] * 33)
+        pg_placeholders = ", ".join(["%s"] * 33)
+        with conn:
+            if validated.is_active:
+                execute_backend_sql(
+                    conn,
+                    sqlite_sql="""
+                    UPDATE crop_deterioration_parameters
+                    SET is_active = 0,
+                        effective_to = COALESCE(effective_to, ?)
+                    WHERE crop_id = ? AND is_active = 1
+                    """,
+                    postgres_sql="""
+                    UPDATE crop_deterioration_parameters
+                    SET is_active = 0,
+                        effective_to = COALESCE(effective_to, %s)
+                    WHERE crop_id = %s AND is_active = 1
+                    """,
+                    params=(validated.effective_from, validated.crop_id),
                 )
-                """,
-                (
+
+            return insert_returning_id_any(
+                conn,
+                sqlite_sql=f"INSERT INTO crop_deterioration_parameters {insert_cols} VALUES ({sqlite_placeholders})",
+                postgres_sql=f"INSERT INTO crop_deterioration_parameters {insert_cols} VALUES ({pg_placeholders}) RETURNING param_id",
+                params=(
                     validated.crop_id,
                     validated.param_version,
                     validated.effective_from,
@@ -385,29 +405,33 @@ class CropRegistry:
                     validated.reviewed_at,
                 ),
             )
-            assert cursor.lastrowid is not None
-            return int(cursor.lastrowid)
 
     @classmethod
-    def seed_defaults(cls, conn: sqlite3.Connection) -> None:
+    def seed_defaults(cls, conn: Any) -> None:
         """Idempotently seed initial crop profiles and unverified illustrative defaults."""
         for profile in DEFAULT_CROP_PROFILES:
             cls.upsert_crop_profile(conn, profile)
         for params in DEFAULT_CROP_PARAMETERS:
-            existing = conn.execute(
-                """
+            existing = execute_backend_sql(
+                conn,
+                sqlite_sql="""
                 SELECT param_id FROM crop_deterioration_parameters
                 WHERE crop_id = ? AND param_version = ?
                 """,
-                (params.crop_id, params.param_version),
+                postgres_sql="""
+                SELECT param_id FROM crop_deterioration_parameters
+                WHERE crop_id = %s AND param_version = %s
+                """,
+                params=(params.crop_id, params.param_version),
             ).fetchone()
             if existing is None:
                 cls.register_parameter_version(conn, params)
 
     @staticmethod
-    def get_active_entry(conn: sqlite3.Connection, crop_id: str) -> CropRegistryEntry:
-        row = conn.execute(
-            """
+    def get_active_entry(conn: Any, crop_id: str) -> CropRegistryEntry:
+        row = execute_backend_sql(
+            conn,
+            sqlite_sql="""
             SELECT p.*, c.common_name, c.agmarknet_commodity_name, c.category,
                    c.ethylene_profile, c.default_packaging_type,
                    c.default_pack_cost_per_kg, c.co2e_kg_per_kg_lost
@@ -415,7 +439,15 @@ class CropRegistry:
             JOIN crop_profiles c ON c.crop_id = p.crop_id
             WHERE p.crop_id = ? AND p.is_active = 1
             """,
-            (crop_id,),
+            postgres_sql="""
+            SELECT p.*, c.common_name, c.agmarknet_commodity_name, c.category,
+                   c.ethylene_profile, c.default_packaging_type,
+                   c.default_pack_cost_per_kg, c.co2e_kg_per_kg_lost
+            FROM crop_deterioration_parameters p
+            JOIN crop_profiles c ON c.crop_id = p.crop_id
+            WHERE p.crop_id = %s AND p.is_active = 1
+            """,
+            params=(crop_id,),
         ).fetchone()
         if row is None:
             raise KeyError(f"No active crop parameter version found for crop_id={crop_id!r}")
@@ -434,7 +466,7 @@ class CropRegistry:
         )
 
     @staticmethod
-    def list_active_entries(conn: sqlite3.Connection) -> list[CropRegistryEntry]:
+    def list_active_entries(conn: Any) -> list[CropRegistryEntry]:
         rows = conn.execute(
             """
             SELECT p.*, c.common_name, c.agmarknet_commodity_name, c.category,
