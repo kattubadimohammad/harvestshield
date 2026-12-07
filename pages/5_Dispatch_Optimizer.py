@@ -284,6 +284,12 @@ def required_cost(raw: str, label: str) -> float:
 
 
 if submitted:
+    optimization_saved = False
+    result = None
+    saved_ids: list[int] = []
+    excluded_markets: list[str] = []
+    price_dates_by_market: dict[str, str] = {}
+    weather_result = None
     try:
         cost_config = CostConfigInput(
             pack_cost_per_kg=required_cost(pack_cost, "packaging cost"),
@@ -312,7 +318,6 @@ if submitted:
                 stale_ttl_hours=config.price_stale_ttl_days * 24,
             )
             market_candidates = []
-            excluded_markets = []
             for market_row in market_rows:
                 try:
                     quote = price_service.get_market_quote_input_for_optimizer(
@@ -322,6 +327,7 @@ if submitted:
                         now_utc=now_utc,
                     )
                     market_candidates.append((dict(market_row), quote))
+                    price_dates_by_market[quote.market_id] = quote.price_observed_at
                 except MarketPriceError as exc:
                     excluded_markets.append(f"{market_row['market_name']}: {exc}")
 
@@ -440,157 +446,7 @@ if submitted:
                 evaluation_time=now_utc,
             )
             saved_ids = save_recommendation_run(action_conn, result)
-        st.success(
-            f"Optimization completed and saved. Run ID: {result.run_id} · "
-            f"Saved option records: {len(saved_ids)}"
-        )
-
-        # Optional in-memory simulated cold-hub comparison (never persisted to SQLite).
-        if illustrative_hub_cfg is not None:
-            gate_mode = str(illustrative_hub_cfg["gate_mode"])
-            sim_cap_kg = float(illustrative_hub_cfg["cap"])
-            sim_confirmed_at = now_utc.isoformat()
-            if gate_mode == "Capacity unconfirmed (tests Gate 2 block)":
-                sim_confirmed_at = None
-            elif gate_mode == "Insufficient capacity (tests Gate 3 block)":
-                sim_cap_kg = max(0.0, float(batch_input.initial_weight_kg) - 10.0)
-
-            sim_hub = ColdHubInput(
-                facility_id="sim_illustrative_hub",
-                facility_name=f"[SIMULATED] {illustrative_hub_cfg['name']}",
-                latitude=float(illustrative_hub_cfg["lat"]),
-                longitude=float(illustrative_hub_cfg["lon"]),
-                chamber_temp_c=float(illustrative_hub_cfg["temp"]),
-                chamber_rh_pct=float(illustrative_hub_cfg["rh"]),
-                available_capacity_kg=sim_cap_kg,
-                operational_status="active",
-                ethylene_zone=str(illustrative_hub_cfg["ethylene"]),
-                daily_fee_inr_per_kg=float(illustrative_hub_cfg["daily_fee"]),
-                handling_fee_inr_per_kg=float(illustrative_hub_cfg["handle_fee"]),
-                is_verified=True,
-                verification_source="illustrative_simulation_not_verified",
-                verified_at=now_utc.isoformat(),
-                capacity_confirmed_at=sim_confirmed_at,
-                capacity_ttl_hours=24,
-            )
-            sim_candidates = list(candidates)
-            for (_market_row, quote), transit_hours in zip(market_candidates, estimated_transits):
-                weather_bundle = build_transit_weather_segments(
-                    fetch_result=weather_result,
-                    transit_start_utc=now_utc,
-                    transit_hours=transit_hours,
-                    extra_warnings=weather_warnings,
-                )
-                sim_candidates.append(
-                    DispatchCandidateInput(
-                        strategy_type="precool_and_hold_dispatch",
-                        market=quote,
-                        cold_hub=sim_hub,
-                        hold_hours=float(illustrative_hub_cfg["hold_hours"]),
-                        ambient_segments=list(weather_bundle.segments),
-                        weather_audit=weather_bundle.audit_snapshot,
-                        human_threshold_exception=(
-                            HumanThresholdException(
-                                reviewer_id="operator-sim-ui",
-                                decision="authorize_exception",
-                                reason="Simulated cold-hub Gate 4 threshold exception.",
-                                authorized_at=now_utc.isoformat(),
-                            )
-                            if authorize_threshold_exception
-                            else None
-                        ),
-                    )
-                )
-            result = run_dispatch_optimization(
-                batch=batch_input,
-                profile=crop_entry.profile,
-                params=crop_entry.parameters,
-                crop_param_id=crop_entry.param_id,
-                candidates=sim_candidates,
-                cost_config=cost_config,
-                price_adj=price_adj,
-                evaluation_time=now_utc,
-            )
-            st.warning(
-                "Displaying in-memory comparison with a SIMULATED cold hub. "
-                "Only verified direct/cold-hub options were saved to the operational database."
-            )
-        st.caption(
-            f"Engine: {result.engine_version} · Evaluated: {result.evaluated_at} · "
-            f"Weather: {weather_result.freshness_status} "
-            "(origin-anchored proxy, not route-wide)"
-        )
-        if excluded_markets:
-            st.warning("Markets excluded because price data was missing, stale, or ambiguous:")
-            for reason in excluded_markets:
-                st.write(f"- {reason}")
-
-        feasible = list(result.ranked_feasible_options)
-        blocked = list(result.blocked_options)
-        if feasible:
-            st.markdown("### Eligible dispatch rankings")
-            display_rows = [
-                {
-                    "Rank": option.rank_order,
-                    "Strategy": option.strategy_type,
-                    "Market": option.target_market_name,
-                    "Cold facility": option.cold_facility_name or "Direct (none)",
-                    "Hold (h)": round(option.hold_hours, 1),
-                    "Price date": option.price_observed_at,
-                    "Distance (km)": round(option.est_road_distance_km, 2),
-                    "Transit (h)": round(option.est_transit_hours, 2),
-                    "Price (INR/kg)": round(option.observed_base_price_inr_per_kg, 2),
-                    "Arrival tier": option.spoilage.arrival_condition_tier,
-                    "Marketable (kg)": round(option.spoilage.est_marketable_qty_kg, 2),
-                    "Spoilage loss (kg)": round(option.spoilage.est_spoilage_loss_kg, 2),
-                    "Net return (INR)": round(option.costs.net_return_inr, 2),
-                }
-                for option in feasible
-            ]
-            st.dataframe(pd.DataFrame(display_rows), width="stretch", hide_index=True)
-            if any(o.cold_hub_phone_confirmation_notice for o in feasible):
-                st.info(
-                    next(o.cold_hub_phone_confirmation_notice for o in feasible if o.cold_hub_phone_confirmation_notice)
-                )
-            if len(feasible) >= 2:
-                st.markdown("#### Net return comparison across routes (INR)")
-                chart_df = pd.DataFrame(
-                    {
-                        "Option": [
-                            f"{o.target_market_name} ({'Cold Hub' if o.cold_facility_name else 'Direct'})"
-                            for o in feasible
-                        ],
-                        "Estimated net return (INR)": [round(o.costs.net_return_inr, 2) for o in feasible],
-                    }
-                ).set_index("Option")
-                st.bar_chart(chart_df)
-            for option in feasible:
-                route_label = f"{option.target_market_name} ({option.cold_facility_name or 'Direct'})"
-                with st.expander(f"Rank {option.rank_order}: {route_label} — audit and warnings"):
-                    st.write(f"**Distance basis:** {option.distance_basis}")
-                    st.write(f"**Price basis:** {option.price_basis_type}")
-                    st.write(f"**Price multiplier status:** {option.price_multiplier_status}")
-                    st.write(f"**Scientific safety status:** {option.scientific_safety_status}")
-                    st.write(f"**Crop calibration:** {option.calibration_status}")
-                    st.write("**Safety badges:** " + "; ".join(option.safety_badges))
-                    if option.warnings:
-                        st.warning("; ".join(option.warnings))
-                    st.json(option.weather_audit or {})
-        else:
-            st.warning("No dispatch option passed the engine feasibility checks.")
-
-        if blocked:
-            st.markdown("### Blocked options")
-            for option in blocked:
-                st.error(
-                    f"{option.target_market_name}: "
-                    f"{option.rejection_reason or 'Blocked by engine feasibility checks.'}"
-                )
-        st.caption(
-            "The deterministic engine calculates spoilage, costs, and ranking. Distance is a "
-            "proxy; weather is origin-anchored. Crop parameters and condition-price multipliers "
-            "remain explicitly uncalibrated unless supported by reviewed evidence."
-        )
+            optimization_saved = True
     except (ValueError, MarketPriceError, WeatherError) as exc:
         st.error(f"Optimization was not run or saved: {exc}")
     except Exception:
@@ -598,6 +454,165 @@ if submitted:
             "Optimization could not be completed. No success is claimed; check protected app logs "
             "for diagnostics."
         )
+
+    if optimization_saved and result is not None and weather_result is not None:
+        try:
+            st.success(
+                f"Optimization completed and saved. Run ID: {result.run_id} · "
+                f"Saved option records: {len(saved_ids)}"
+            )
+
+            # Optional in-memory simulated cold-hub comparison (never persisted to SQLite).
+            if illustrative_hub_cfg is not None:
+                gate_mode = str(illustrative_hub_cfg["gate_mode"])
+                sim_cap_kg = float(illustrative_hub_cfg["cap"])
+                sim_confirmed_at = now_utc.isoformat()
+                if gate_mode == "Capacity unconfirmed (tests Gate 2 block)":
+                    sim_confirmed_at = None
+                elif gate_mode == "Insufficient capacity (tests Gate 3 block)":
+                    sim_cap_kg = max(0.0, float(batch_input.initial_weight_kg) - 10.0)
+
+                sim_hub = ColdHubInput(
+                    facility_id="sim_illustrative_hub",
+                    facility_name=f"[SIMULATED] {illustrative_hub_cfg['name']}",
+                    latitude=float(illustrative_hub_cfg["lat"]),
+                    longitude=float(illustrative_hub_cfg["lon"]),
+                    chamber_temp_c=float(illustrative_hub_cfg["temp"]),
+                    chamber_rh_pct=float(illustrative_hub_cfg["rh"]),
+                    available_capacity_kg=sim_cap_kg,
+                    operational_status="active",
+                    ethylene_zone=str(illustrative_hub_cfg["ethylene"]),
+                    daily_fee_inr_per_kg=float(illustrative_hub_cfg["daily_fee"]),
+                    handling_fee_inr_per_kg=float(illustrative_hub_cfg["handle_fee"]),
+                    is_verified=True,
+                    verification_source="illustrative_simulation_not_verified",
+                    verified_at=now_utc.isoformat(),
+                    capacity_confirmed_at=sim_confirmed_at,
+                    capacity_ttl_hours=24,
+                )
+                sim_candidates = list(candidates)
+                for (_market_row, quote), transit_hours in zip(market_candidates, estimated_transits):
+                    weather_bundle = build_transit_weather_segments(
+                        fetch_result=weather_result,
+                        transit_start_utc=now_utc,
+                        transit_hours=transit_hours,
+                        extra_warnings=weather_warnings,
+                    )
+                    sim_candidates.append(
+                        DispatchCandidateInput(
+                            strategy_type="precool_and_hold_dispatch",
+                            market=quote,
+                            cold_hub=sim_hub,
+                            hold_hours=float(illustrative_hub_cfg["hold_hours"]),
+                            ambient_segments=list(weather_bundle.segments),
+                            weather_audit=weather_bundle.audit_snapshot,
+                            human_threshold_exception=(
+                                HumanThresholdException(
+                                    reviewer_id="operator-sim-ui",
+                                    decision="authorize_exception",
+                                    reason="Simulated cold-hub Gate 4 threshold exception.",
+                                    authorized_at=now_utc.isoformat(),
+                                )
+                                if authorize_threshold_exception
+                                else None
+                            ),
+                        )
+                    )
+                result = run_dispatch_optimization(
+                    batch=batch_input,
+                    profile=crop_entry.profile,
+                    params=crop_entry.parameters,
+                    crop_param_id=crop_entry.param_id,
+                    candidates=sim_candidates,
+                    cost_config=cost_config,
+                    price_adj=price_adj,
+                    evaluation_time=now_utc,
+                )
+                st.warning(
+                    "Displaying in-memory comparison with a SIMULATED cold hub. "
+                    "Only verified direct/cold-hub options were saved to the operational database."
+                )
+            st.caption(
+                f"Engine: {result.engine_version} · Evaluated: {result.evaluated_at} · "
+                f"Weather: {weather_result.freshness_status} "
+                "(origin-anchored proxy, not route-wide)"
+            )
+            if excluded_markets:
+                st.warning("Markets excluded because price data was missing, stale, or ambiguous:")
+                for reason in excluded_markets:
+                    st.write(f"- {reason}")
+
+            feasible = list(result.ranked_feasible_options)
+            blocked = list(result.blocked_options)
+            if feasible:
+                st.markdown("### Eligible dispatch rankings")
+                display_rows = [
+                    {
+                        "Rank": option.rank_order,
+                        "Strategy": option.strategy_type,
+                        "Market": option.target_market_name,
+                        "Cold facility": option.cold_facility_name or "Direct (none)",
+                        "Hold (h)": round(option.hold_hours, 1),
+                        "Price date": price_dates_by_market.get(option.target_market_id) or "Unavailable",
+                        "Distance (km)": round(option.est_road_distance_km, 2),
+                        "Transit (h)": round(option.est_transit_hours, 2),
+                        "Price (INR/kg)": round(option.observed_base_price_inr_per_kg, 2),
+                        "Arrival tier": option.spoilage.arrival_condition_tier,
+                        "Marketable (kg)": round(option.spoilage.est_marketable_qty_kg, 2),
+                        "Spoilage loss (kg)": round(option.spoilage.est_spoilage_loss_kg, 2),
+                        "Net return (INR)": round(option.costs.net_return_inr, 2),
+                    }
+                    for option in feasible
+                ]
+                st.dataframe(pd.DataFrame(display_rows), width="stretch", hide_index=True)
+                if any(o.cold_hub_phone_confirmation_notice for o in feasible):
+                    st.info(
+                        next(o.cold_hub_phone_confirmation_notice for o in feasible if o.cold_hub_phone_confirmation_notice)
+                    )
+                if len(feasible) >= 2:
+                    st.markdown("#### Net return comparison across routes (INR)")
+                    chart_df = pd.DataFrame(
+                        {
+                            "Option": [
+                                f"{o.target_market_name} ({'Cold Hub' if o.cold_facility_name else 'Direct'})"
+                                for o in feasible
+                            ],
+                            "Estimated net return (INR)": [round(o.costs.net_return_inr, 2) for o in feasible],
+                        }
+                    ).set_index("Option")
+                    st.bar_chart(chart_df)
+                for option in feasible:
+                    route_label = f"{option.target_market_name} ({option.cold_facility_name or 'Direct'})"
+                    with st.expander(f"Rank {option.rank_order}: {route_label} — audit and warnings"):
+                        st.write(f"**Distance basis:** {option.distance_basis}")
+                        st.write(f"**Price basis:** {option.price_basis_type}")
+                        st.write(f"**Price multiplier status:** {option.price_multiplier_status}")
+                        st.write(f"**Scientific safety status:** {option.scientific_safety_status}")
+                        st.write(f"**Crop calibration:** {option.calibration_status}")
+                        st.write("**Safety badges:** " + "; ".join(option.safety_badges))
+                        if option.warnings:
+                            st.warning("; ".join(option.warnings))
+                        st.json(option.weather_audit or {})
+            else:
+                st.warning("No dispatch option passed the engine feasibility checks.")
+
+            if blocked:
+                st.markdown("### Blocked options")
+                for option in blocked:
+                    st.error(
+                        f"{option.target_market_name}: "
+                        f"{option.rejection_reason or 'Blocked by engine feasibility checks.'}"
+                    )
+            st.caption(
+                "The deterministic engine calculates spoilage, costs, and ranking. Distance is a "
+                "proxy; weather is origin-anchored. Crop parameters and condition-price multipliers "
+                "remain explicitly uncalibrated unless supported by reviewed evidence."
+            )
+        except Exception as render_exc:
+            st.error(
+                f"Optimization was saved (Run ID: {result.run_id}), but results could not be "
+                f"rendered ({type(render_exc).__name__}). Check Reports & History."
+            )
 
 st.caption(
     "Direct routes only in this integration. Cold-hub dispatch requires verified facility "

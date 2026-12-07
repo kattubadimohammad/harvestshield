@@ -293,3 +293,131 @@ def test_reports_history_masks_unapproved_q_eff_for_rejected_batch(
         for m in app.metric
     )
     assert any("Override used: `No (rejected)`" in c.value for c in app.caption)
+
+
+def _seed_fresh_weather_for_origin(db_path: Path, batch_id: str) -> None:
+    from harvestshield.integrations.weather.models import HourlyWeatherPoint, WeatherFetchResult
+    from harvestshield.integrations.weather.repository import save_weather_observations
+
+    now_utc = datetime.now(timezone.utc)
+    base_hour = now_utc.replace(minute=0, second=0, microsecond=0)
+    conn = initialize_database(db_path)
+    try:
+        save_weather_observations(
+            conn,
+            WeatherFetchResult(
+                origin_latitude=13.1367,
+                origin_longitude=78.1292,
+                fetched_at=now_utc,
+                freshness_status="live",
+                weather_source_mode="api_observed_forecast",
+                observations=[
+                    HourlyWeatherPoint(
+                        forecast_hour_utc=base_hour + timedelta(hours=i),
+                        temperature_2m_c=28.0,
+                        relative_humidity_pct=65.0,
+                    )
+                    for i in range(6)
+                ],
+            ),
+            batch_id=batch_id,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_dispatch_optimizer_submission_succeeds_without_contradictory_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "dispatch_submit.sqlite3"
+    _seed_two_markets_and_prices(db_path)
+    _seed_fresh_weather_for_origin(db_path, batch_id="batch-stage2-001")
+
+    monkeypatch.setenv("HARVESTSHIELD_DB_PATH", str(db_path))
+    monkeypatch.delenv("HARVESTSHIELD_DATABASE_URL", raising=False)
+
+    page_path = Path(__file__).resolve().parents[1] / "pages" / "5_Dispatch_Optimizer.py"
+    app = AppTest.from_file(str(page_path), default_timeout=60).run(timeout=60)
+    assert not app.exception
+
+    app.button(key="load_cost_preset").click().run(timeout=60)
+    assert not app.exception
+
+    run_buttons = [b for b in app.button if b.label == "Run dispatch optimization"]
+    assert len(run_buttons) == 1
+    run_buttons[0].click().run(timeout=60)
+
+    assert not app.exception
+    assert any("Optimization completed and saved" in s.value for s in app.success)
+    assert not app.error
+
+    expected_date = datetime.now(timezone.utc).date().isoformat()
+    price_date_dfs = [df.value for df in app.dataframe if "Price date" in df.value.columns]
+    assert len(price_date_dfs) == 1
+    rankings_df = price_date_dfs[0]
+    assert all(val == expected_date for val in rankings_df["Price date"])
+
+    conn = initialize_database(db_path)
+    try:
+        count = conn.execute("SELECT COUNT(*) FROM dispatch_recommendations").fetchone()[0]
+        assert count == 1
+    finally:
+        conn.close()
+
+
+def test_dispatch_optimizer_handles_missing_price_date_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "dispatch_missing_date.sqlite3"
+    _seed_two_markets_and_prices(db_path)
+    _seed_fresh_weather_for_origin(db_path, batch_id="batch-stage2-001")
+
+    original_get_quote = MandiPriceService.get_market_quote_input_for_optimizer
+
+    def _quote_with_missing_date(
+        self: MandiPriceService,
+        *,
+        market_id: str,
+        crop_id: str,
+        grade: str = "FAQ",
+        variety: str | None = None,
+        now_utc: datetime | None = None,
+    ):
+        quote = original_get_quote(
+            self,
+            market_id=market_id,
+            crop_id=crop_id,
+            grade=grade,
+            variety=variety,
+            now_utc=now_utc,
+        )
+        return quote.model_copy(update={"price_observed_at": ""})
+
+    monkeypatch.setattr(
+        MandiPriceService,
+        "get_market_quote_input_for_optimizer",
+        _quote_with_missing_date,
+    )
+    monkeypatch.setenv("HARVESTSHIELD_DB_PATH", str(db_path))
+    monkeypatch.delenv("HARVESTSHIELD_DATABASE_URL", raising=False)
+
+    page_path = Path(__file__).resolve().parents[1] / "pages" / "5_Dispatch_Optimizer.py"
+    app = AppTest.from_file(str(page_path), default_timeout=60).run(timeout=60)
+    assert not app.exception
+
+    app.button(key="load_cost_preset").click().run(timeout=60)
+    assert not app.exception
+
+    run_buttons = [b for b in app.button if b.label == "Run dispatch optimization"]
+    assert len(run_buttons) == 1
+    run_buttons[0].click().run(timeout=60)
+
+    assert not app.exception
+    assert any("Optimization completed and saved" in s.value for s in app.success)
+    assert not app.error
+
+    price_date_dfs = [df.value for df in app.dataframe if "Price date" in df.value.columns]
+    assert len(price_date_dfs) == 1
+    rankings_df = price_date_dfs[0]
+    assert all(val == "Unavailable" for val in rankings_df["Price date"])
