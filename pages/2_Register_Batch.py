@@ -8,15 +8,22 @@ from zoneinfo import ZoneInfo
 import streamlit as st
 
 from harvestshield.domain.crop_registry import CropRegistry
+from harvestshield.ui.auth_gate import (
+    require_active_organization_context,
+    require_authenticated_session,
+    resolve_ui_authorization_context,
+)
 from harvestshield.ui.batches import BatchRegistrationError, register_batch
 from harvestshield.ui.db_session import load_ui_config, ui_db_session
 from harvestshield.ui.workflow_stepper import render_workflow_stepper
 
 st.title("Register Batch")
+config = load_ui_config()
+session = require_authenticated_session(config)
+require_active_organization_context(session, config)
 render_workflow_stepper("register")
 st.write("Record harvested produce and its origin before quality assessment and dispatch planning.")
 
-config = load_ui_config()
 try:
     with ui_db_session(config) as conn:
         CropRegistry.seed_defaults(conn)
@@ -48,8 +55,10 @@ if submitted:
     harvest_dt = datetime.combine(harvest_date, harvest_time).replace(tzinfo=ZoneInfo("Asia/Kolkata"))
     try:
         with ui_db_session(config) as write_conn:
+            actor = resolve_ui_authorization_context(write_conn, session)
             batch_id = register_batch(
                 write_conn,
+                actor=actor,
                 crop_id=crop_options[selected_crop],
                 batch_label=batch_label,
                 harvest_timestamp=harvest_dt.isoformat(),
@@ -61,6 +70,8 @@ if submitted:
         st.success("Batch registered successfully.")
         st.code(batch_id)
         st.info("Quality review is pending. The initial neutral quality factor is not an AI assessment and cannot establish dispatch eligibility.")
+    except PermissionError as exc:
+        st.error(str(exc))
     except BatchRegistrationError as exc:
         st.error(f"Please correct the batch details: {exc}")
     except Exception:

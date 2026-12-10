@@ -9,6 +9,7 @@ description = "AI & Weather-Aware Post-Harvest Dispatch Intelligence (Milestone 
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "argon2-cffi>=23.1.0",
     "google-genai>=1.0.0",
     "pillow>=10.0.0",
     "pillow-avif-plugin>=1.4.6",

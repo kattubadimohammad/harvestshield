@@ -4,7 +4,13 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
+from harvestshield.authz import Permission, require_permission
 from harvestshield.integrations.vision.repository import get_batch_vision_audit
+from harvestshield.ui.auth_gate import (
+    require_active_organization_context,
+    require_authenticated_session,
+    resolve_ui_authorization_context,
+)
 from harvestshield.ui.db_session import load_ui_config, ui_db_session
 from harvestshield.ui.explainability import (
     build_explainable_quality_card,
@@ -17,6 +23,12 @@ from harvestshield.ui.quality_card_view import (
 from harvestshield.ui.workflow_stepper import render_workflow_stepper
 
 st.title("Reports & History")
+config = load_ui_config()
+session = require_authenticated_session(config)
+require_active_organization_context(session, config)
+with ui_db_session(config) as auth_conn:
+    actor = resolve_ui_authorization_context(auth_conn, session)
+    require_permission(actor, Permission.OVERVIEW_REPORTS_READ, conn=auth_conn)
 render_workflow_stepper("history")
 st.write("Review saved batches, recommendation snapshots, and recorded outcomes.")
 st.caption(
@@ -45,7 +57,6 @@ _OUTCOME_COLS = [
     "Actual net return (INR)", "Notes", "Recorded at (UTC)",
 ]
 
-config = load_ui_config()
 try:
     with ui_db_session(config) as conn:
         batch_rows = conn.execute(
@@ -66,6 +77,7 @@ try:
                 effective_quality_factor AS "Effective quality factor",
                 created_at AS "Registered at (UTC)"
             FROM harvest_batches
+            WHERE organization_id IS NOT NULL
             ORDER BY created_at DESC, batch_label ASC
             """
         ).fetchall()
@@ -96,6 +108,7 @@ try:
             FROM dispatch_recommendations r
             JOIN harvest_batches b ON b.batch_id = r.batch_id
             JOIN market_locations m ON m.market_id = r.target_market_id
+            WHERE r.organization_id IS NOT NULL AND b.organization_id IS NOT NULL
             ORDER BY r.created_at DESC, r.run_id, r.rank_order
             """
         ).fetchall()
@@ -118,6 +131,7 @@ try:
             FROM actual_batch_outcomes o
             JOIN harvest_batches b ON b.batch_id = o.batch_id
             JOIN market_locations m ON m.market_id = o.actual_market_id
+            WHERE o.organization_id IS NOT NULL AND b.organization_id IS NOT NULL
             ORDER BY o.recorded_at DESC
             """
         ).fetchall()
@@ -178,7 +192,9 @@ else:
             )
             with ui_db_session(config) as audit_conn:
                 audit_record = get_batch_vision_audit(
-                    audit_conn, audit_labels[selected_audit_label]
+                    audit_conn,
+                    audit_labels[selected_audit_label],
+                    actor=resolve_ui_authorization_context(audit_conn, session),
                 )
             payload = audit_record.get("ai_assessment_payload", {})
             render_human_review_diff(

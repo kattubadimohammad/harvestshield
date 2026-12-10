@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 
 import pytest
 
+from authz_test_utils import create_synthetic_context
+from harvestshield.authz import Role
 from harvestshield.domain.crop_registry import CropRegistry
 from harvestshield.domain.threshold_safety import HumanThresholdException
 from harvestshield.engine import (
@@ -22,6 +24,7 @@ from harvestshield.engine import (
 )
 
 EVAL_NOW = datetime(2026, 11, 28, 6, 0, tzinfo=timezone.utc)
+_DISPATCH_ACTOR = create_synthetic_context(Role.OPERATOR)
 
 
 def test_golden_example_1_tomato_firm_ripe(seeded_conn: sqlite3.Connection) -> None:
@@ -109,6 +112,7 @@ def test_golden_example_1_tomato_firm_ripe(seeded_conn: sqlite3.Connection) -> N
 
     # Without an explicit HumanThresholdException, unknown freezing threshold blocks Option C.
     unconfirmed = run_dispatch_optimization(
+        actor=_DISPATCH_ACTOR,
         batch=batch,
         profile=entry.profile,
         params=entry.parameters,
@@ -141,6 +145,7 @@ def test_golden_example_1_tomato_firm_ripe(seeded_conn: sqlite3.Connection) -> N
         authorized_at="2026-11-28T05:30:00Z",
     )
     res = run_dispatch_optimization(
+        actor=_DISPATCH_ACTOR,
         batch=batch,
         profile=entry.profile,
         params=entry.parameters,
@@ -297,6 +302,7 @@ def test_golden_example_2_onion_humidity_and_hub_rejections(seeded_conn: sqlite3
     )
 
     res = run_dispatch_optimization(
+        actor=_DISPATCH_ACTOR,
         batch=batch,
         profile=entry.profile,
         params=entry.parameters,
@@ -421,6 +427,7 @@ def test_golden_example_3_spinach_extrapolation_and_ethylene_gate(
     )
 
     res = run_dispatch_optimization(
+        actor=_DISPATCH_ACTOR,
         batch=batch,
         profile=entry.profile,
         params=entry.parameters,

@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from authz_test_utils import create_test_context
+from harvestshield.authz import Role
 from harvestshield.db.schema import initialize_database
 from harvestshield.domain.crop_registry import CropRegistry
 from harvestshield.integrations.market_prices.exceptions import MarketPriceUnavailableError
@@ -36,16 +38,20 @@ def _seed_two_markets_and_prices(db_path: Path) -> None:
                 ("bengaluru_apmc", "Bengaluru APMC", "Bengaluru", "Bengaluru", "Karnataka", 12.9716, 77.5946),
             ],
         )
+        actor = create_test_context(
+            conn, username="stage2_market_operator", role=Role.OPERATOR
+        )
         conn.execute(
             """
             INSERT INTO harvest_batches (
-                batch_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
+                organization_id, batch_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
                 origin_label, origin_lat, origin_lon, ai_assessment_id,
                 ai_quality_factor, ai_confidence, ai_defect_severity,
                 human_review_status, effective_quality_factor
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'accepted_unmodified', ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'accepted_unmodified', ?)
             """,
             (
+                actor.organization_id,
                 "batch-stage2-001",
                 "tomato_firm_ripe",
                 "Stage 2 Tomato Lot",
@@ -65,7 +71,7 @@ def _seed_two_markets_and_prices(db_path: Path) -> None:
         fresh_date = now_utc.date().isoformat()
         stale_date = (now_utc.date() - timedelta(days=14)).isoformat()
 
-        service = MandiPriceService(conn)
+        service = MandiPriceService(conn, actor=actor)
         for market_id, market_name, district, variety, arr_date, modal_q in [
             ("kolar_apmc", "Kolar APMC", "Kolar", "Local", fresh_date, 1800.0),
             ("kolar_apmc", "Kolar APMC", "Kolar", "Hybrid", fresh_date, 2200.0),
@@ -189,14 +195,18 @@ def test_explainable_quality_card_and_human_review_diff() -> None:
 
 
 def test_dispatch_optimizer_ui_populates_variety_selector(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, auth_token_factory
 ) -> None:
     db_path = tmp_path / "stage2_ui.db"
     _seed_two_markets_and_prices(db_path)
 
     monkeypatch.setenv("HARVESTSHIELD_DB_PATH", str(db_path))
     page_path = Path(__file__).resolve().parents[1] / "pages" / "5_Dispatch_Optimizer.py"
-    app = AppTest.from_file(str(page_path), default_timeout=60).run(timeout=60)
+    app = AppTest.from_file(str(page_path), default_timeout=60)
+    app.session_state["auth_session_token"] = auth_token_factory(
+        db_path, role=Role.OPERATOR
+    )
+    app.run(timeout=60)
 
     assert not app.exception
     variety_box = next(
@@ -247,22 +257,26 @@ def test_human_review_diff_for_rejected_and_accepted_batches() -> None:
 
 
 def test_reports_history_masks_unapproved_q_eff_for_rejected_batch(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, auth_token_factory
 ) -> None:
     db_path = tmp_path / "rejected_history.db"
     conn = initialize_database(db_path)
     try:
         CropRegistry.seed_defaults(conn)
+        actor = create_test_context(
+            conn, username="stage2_report_operator", role=Role.OPERATOR
+        )
         conn.execute(
             """
             INSERT INTO harvest_batches (
-                batch_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
+                organization_id, batch_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
                 origin_label, origin_lat, origin_lon, ai_assessment_id,
                 ai_quality_factor, ai_confidence, ai_defect_severity,
                 human_review_status, human_override_used, effective_quality_factor
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'rejected_mismatch_or_invalid', 1, 1.0)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'rejected_mismatch_or_invalid', 1, 1.0)
             """,
             (
+                actor.organization_id,
                 "batch-rej-hist-001",
                 "tomato_firm_ripe",
                 "HS-MK-TOMATO-TEST-001",
@@ -283,7 +297,11 @@ def test_reports_history_masks_unapproved_q_eff_for_rejected_batch(
 
     monkeypatch.setenv("HARVESTSHIELD_DB_PATH", str(db_path))
     page_path = Path(__file__).resolve().parents[1] / "pages" / "6_Reports_History.py"
-    app = AppTest.from_file(str(page_path), default_timeout=60).run(timeout=60)
+    app = AppTest.from_file(str(page_path), default_timeout=60)
+    app.session_state["auth_session_token"] = auth_token_factory(
+        db_path, role=Role.OPERATOR
+    )
+    app.run(timeout=60)
 
     assert not app.exception
     batch_df = app.dataframe[0].value
@@ -296,6 +314,7 @@ def test_reports_history_masks_unapproved_q_eff_for_rejected_batch(
 
 
 def _seed_fresh_weather_for_origin(db_path: Path, batch_id: str) -> None:
+    from authz_test_utils import create_test_context
     from harvestshield.integrations.weather.models import HourlyWeatherPoint, WeatherFetchResult
     from harvestshield.integrations.weather.repository import save_weather_observations
 
@@ -303,6 +322,7 @@ def _seed_fresh_weather_for_origin(db_path: Path, batch_id: str) -> None:
     base_hour = now_utc.replace(minute=0, second=0, microsecond=0)
     conn = initialize_database(db_path)
     try:
+        actor = create_test_context(conn, username="weather_operator", role=Role.OPERATOR)
         save_weather_observations(
             conn,
             WeatherFetchResult(
@@ -320,6 +340,7 @@ def _seed_fresh_weather_for_origin(db_path: Path, batch_id: str) -> None:
                     for i in range(6)
                 ],
             ),
+            actor=actor,
             batch_id=batch_id,
         )
         conn.commit()
@@ -328,7 +349,7 @@ def _seed_fresh_weather_for_origin(db_path: Path, batch_id: str) -> None:
 
 
 def test_dispatch_optimizer_submission_succeeds_without_contradictory_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auth_token_factory
 ) -> None:
     db_path = tmp_path / "dispatch_submit.sqlite3"
     _seed_two_markets_and_prices(db_path)
@@ -338,7 +359,11 @@ def test_dispatch_optimizer_submission_succeeds_without_contradictory_error(
     monkeypatch.delenv("HARVESTSHIELD_DATABASE_URL", raising=False)
 
     page_path = Path(__file__).resolve().parents[1] / "pages" / "5_Dispatch_Optimizer.py"
-    app = AppTest.from_file(str(page_path), default_timeout=60).run(timeout=60)
+    app = AppTest.from_file(str(page_path), default_timeout=60)
+    app.session_state["auth_session_token"] = auth_token_factory(
+        db_path, role=Role.OPERATOR
+    )
+    app.run(timeout=60)
     assert not app.exception
 
     app.button(key="load_cost_preset").click().run(timeout=60)
@@ -367,7 +392,7 @@ def test_dispatch_optimizer_submission_succeeds_without_contradictory_error(
 
 
 def test_dispatch_optimizer_handles_missing_price_date_safely(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auth_token_factory
 ) -> None:
     db_path = tmp_path / "dispatch_missing_date.sqlite3"
     _seed_two_markets_and_prices(db_path)
@@ -403,7 +428,11 @@ def test_dispatch_optimizer_handles_missing_price_date_safely(
     monkeypatch.delenv("HARVESTSHIELD_DATABASE_URL", raising=False)
 
     page_path = Path(__file__).resolve().parents[1] / "pages" / "5_Dispatch_Optimizer.py"
-    app = AppTest.from_file(str(page_path), default_timeout=60).run(timeout=60)
+    app = AppTest.from_file(str(page_path), default_timeout=60)
+    app.session_state["auth_session_token"] = auth_token_factory(
+        db_path, role=Role.OPERATOR
+    )
+    app.run(timeout=60)
     assert not app.exception
 
     app.button(key="load_cost_preset").click().run(timeout=60)

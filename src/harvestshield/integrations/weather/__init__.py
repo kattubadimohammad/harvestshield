@@ -25,6 +25,7 @@ from harvestshield.integrations.weather.open_meteo import (
 from harvestshield.integrations.weather.repository import (
     build_transit_weather_segments,
     get_weather_for_origin,
+    load_batch_weather_associations,
     load_cached_weather,
     save_weather_observations,
 )
@@ -47,6 +48,7 @@ __all__ = [
     "build_transit_weather_segments",
     "compute_required_hour_buckets",
     "get_weather_for_origin",
+    "load_batch_weather_associations",
     "load_cached_weather",
     "parse_open_meteo_payload",
     "save_weather_observations",

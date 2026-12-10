@@ -23,6 +23,8 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from harvestshield.authz.models import AuthorizationContext, Permission
+from harvestshield.authz.service import require_permission
 from harvestshield.db.connection import execute_backend_sql
 
 from harvestshield.integrations.market_prices.agmarknet_v2_client import (
@@ -66,14 +68,17 @@ class MandiPriceService:
         client: DataGovMandiClient | None = None,
         agmarknet_v2_client: AgmarknetV2Client | None = None,
         repository: MandiPriceRepository | None = None,
+        actor: AuthorizationContext | None = None,
         fresh_ttl_hours: float = 48.0,
         stale_ttl_hours: float = 168.0,
     ) -> None:
         self._conn = conn
+        self._actor = actor
         self._client = client
         self._agmarknet_v2_client = agmarknet_v2_client
         self._repo = repository or MandiPriceRepository(
             conn,
+            actor=actor,
             fresh_ttl_hours=fresh_ttl_hours,
             stale_ttl_hours=stale_ttl_hours,
         )
@@ -233,6 +238,7 @@ class MandiPriceService:
         min/max prices, so grade is explicitly recorded as "Not reported" and
         those bounds remain NULL.
         """
+        require_permission(self._actor, Permission.MARKET_WEATHER_FETCH, conn=self._conn)
         if self._agmarknet_v2_client is None:
             raise RuntimeError(
                 "MandiPriceService has no AgmarknetV2Client configured. "
@@ -306,7 +312,7 @@ class MandiPriceService:
                 price_unit_raw=observation.price_unit_raw,
                 fetch_timestamp_utc=fetched_at,
             )
-            self._repo.upsert(price)
+            self._repo.upsert(price, actor=self._actor)
             stored.append(price)
         return stored
 
@@ -345,6 +351,7 @@ class MandiPriceService:
         RuntimeError
             If no API client was configured.
         """
+        require_permission(self._actor, Permission.MARKET_WEATHER_FETCH, conn=self._conn)
         if self._client is None:
             raise RuntimeError(
                 "MandiPriceService has no DataGovMandiClient configured. "
@@ -441,7 +448,7 @@ class MandiPriceService:
                 )
                 if price is None:
                     continue
-                self._repo.upsert(price)
+                self._repo.upsert(price, actor=self._actor)
                 stored.append(price)
 
         return stored

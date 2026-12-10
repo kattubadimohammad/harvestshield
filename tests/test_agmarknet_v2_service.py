@@ -1,6 +1,8 @@
 """Service and persistence tests for AGMARKNET 2.0 integration."""
 from datetime import date, datetime, timezone
 
+from authz_test_utils import create_test_context
+from harvestshield.authz import Role
 from harvestshield.db.schema import initialize_database
 from harvestshield.integrations.market_prices.agmarknet_v2_client import (
     AgmarknetV2PriceObservation,
@@ -57,10 +59,11 @@ def _observation(price=1130.0, arrival=date(2026, 11, 29)):
 
 def test_v2_service_persists_normalized_price_and_source_provenance(tmp_path):
     conn = _database(tmp_path)
+    actor = create_test_context(conn, username="market_operator", role=Role.OPERATOR)
     client = FakeAgmarknetV2Client([_observation()])
     service = MandiPriceService(
-        conn, agmarknet_v2_client=client,
-        repository=MandiPriceRepository(conn),
+        conn, actor=actor, agmarknet_v2_client=client,
+        repository=MandiPriceRepository(conn, actor=actor),
     )
 
     stored = service.fetch_and_store_agmarknet_v2_prices(
@@ -91,7 +94,8 @@ def test_v2_service_persists_normalized_price_and_source_provenance(tmp_path):
 
 def test_different_sources_do_not_overwrite_same_market_crop_date(tmp_path):
     conn = _database(tmp_path)
-    repo = MandiPriceRepository(conn)
+    actor = create_test_context(conn, username="market_operator", role=Role.OPERATOR)
+    repo = MandiPriceRepository(conn, actor=actor)
     legacy = NormalizedMandiPrice(
         source_name="Legacy data.gov.in",
         resource_id="9ef84268-d588-465a-a308-a864a43d0070",
@@ -139,8 +143,9 @@ def test_different_sources_do_not_overwrite_same_market_crop_date(tmp_path):
 
 def test_optimizer_default_grade_can_retrieve_explicitly_ungraded_v2_price(tmp_path):
     conn = _database(tmp_path)
+    actor = create_test_context(conn, username="market_operator", role=Role.OPERATOR)
     client = FakeAgmarknetV2Client([_observation()])
-    service = MandiPriceService(conn, agmarknet_v2_client=client)
+    service = MandiPriceService(conn, actor=actor, agmarknet_v2_client=client)
     service.fetch_and_store_agmarknet_v2_prices(
         crop_id="tomato_firm_ripe",
         market_id="kolar",

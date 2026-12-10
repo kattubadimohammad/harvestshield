@@ -8,6 +8,11 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from harvestshield.authz.models import AuthorizationContext, Permission
+from harvestshield.authz.service import (
+    require_organization_scope,
+    require_permission,
+)
 from harvestshield.db.connection import execute_backend_sql
 from harvestshield.engine.models import BatchInput
 
@@ -16,9 +21,121 @@ class BatchRegistrationError(ValueError):
     """Raised when batch registration input is invalid."""
 
 
+def require_batch_scope(
+    conn: Any,
+    *,
+    actor: AuthorizationContext | None,
+    batch_id: str,
+    permission: Permission = Permission.OVERVIEW_REPORTS_READ,
+) -> AuthorizationContext:
+    """Return the revalidated active organization that owns an existing batch."""
+    authorized = require_organization_scope(
+        actor,
+        permission,
+        conn=conn,
+    )
+    row = execute_backend_sql(
+        conn,
+        sqlite_sql="""
+        SELECT 1 FROM harvest_batches
+        WHERE organization_id = ? AND batch_id = ?
+        """,
+        postgres_sql="""
+        SELECT 1 FROM harvest_batches
+        WHERE organization_id = %s AND batch_id = %s
+        """,
+        params=(authorized.organization_id, batch_id),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"Batch not found in the active organization: {batch_id!r}")
+    return authorized
+
+
+def list_batches(
+    conn: Any,
+    *,
+    actor: AuthorizationContext | None,
+) -> tuple[dict[str, Any], ...]:
+    """List batches owned by the authenticated active organization."""
+    authorized = require_organization_scope(
+        actor,
+        Permission.OVERVIEW_REPORTS_READ,
+        conn=conn,
+    )
+    rows = execute_backend_sql(
+        conn,
+        sqlite_sql="""
+        SELECT batch_id, crop_id, batch_label, harvest_timestamp,
+               initial_weight_kg, origin_label, origin_lat, origin_lon,
+               human_review_status, effective_quality_factor,
+               ai_assessment_id, ai_assessed_at,
+               ai_quality_factor, ai_confidence, ai_defect_severity,
+               human_reviewer_id, human_reviewed_at,
+               organization_id, created_at
+        FROM harvest_batches
+        WHERE organization_id = ?
+        ORDER BY harvest_timestamp DESC, batch_label ASC
+        """,
+        postgres_sql="""
+        SELECT batch_id, crop_id, batch_label, harvest_timestamp,
+               initial_weight_kg, origin_label, origin_lat, origin_lon,
+               human_review_status, effective_quality_factor,
+               ai_assessment_id, ai_assessed_at,
+               ai_quality_factor, ai_confidence, ai_defect_severity,
+               human_reviewer_id, human_reviewed_at,
+               organization_id, created_at
+        FROM harvest_batches
+        WHERE organization_id = %s
+        ORDER BY harvest_timestamp DESC, batch_label ASC
+        """,
+        params=(authorized.organization_id,),
+    ).fetchall()
+    return tuple(dict(row) for row in rows)
+
+
+def get_batch(
+    conn: Any,
+    *,
+    actor: AuthorizationContext | None,
+    batch_id: str,
+) -> dict[str, Any]:
+    """Retrieve one batch only when it belongs to the active organization."""
+    authorized = require_batch_scope(conn, actor=actor, batch_id=batch_id)
+    row = execute_backend_sql(
+        conn,
+        sqlite_sql="""
+        SELECT batch_id, crop_id, batch_label, harvest_timestamp,
+               initial_weight_kg, origin_label, origin_lat, origin_lon,
+               human_review_status, effective_quality_factor,
+               ai_assessment_id, ai_assessed_at,
+               ai_quality_factor, ai_confidence, ai_defect_severity,
+               human_reviewer_id, human_reviewed_at,
+               organization_id, created_at
+        FROM harvest_batches
+        WHERE organization_id = ? AND batch_id = ?
+        """,
+        postgres_sql="""
+        SELECT batch_id, crop_id, batch_label, harvest_timestamp,
+               initial_weight_kg, origin_label, origin_lat, origin_lon,
+               human_review_status, effective_quality_factor,
+               ai_assessment_id, ai_assessed_at,
+               ai_quality_factor, ai_confidence, ai_defect_severity,
+               human_reviewer_id, human_reviewed_at,
+               organization_id, created_at
+        FROM harvest_batches
+        WHERE organization_id = %s AND batch_id = %s
+        """,
+        params=(authorized.organization_id, batch_id),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"Batch not found in the active organization: {batch_id!r}")
+    return dict(row)
+
+
 def register_batch(
     conn: Any,
     *,
+    actor: AuthorizationContext | None = None,
     crop_id: str,
     batch_label: str,
     harvest_timestamp: str,
@@ -32,6 +149,9 @@ def register_batch(
     The initial quality factor is a neutral database-required placeholder, not
     an AI assessment. Human review remains pending until the quality workflow.
     """
+    authorized = require_permission(actor, Permission.BATCH_REGISTER, conn=conn)
+    if authorized.organization_id is None:
+        raise PermissionError("Authorization denied: active organization context is required.")
     clean_label = batch_label.strip()
     clean_origin = origin_label.strip()
     if not clean_label:
@@ -60,20 +180,21 @@ def register_batch(
         conn,
         sqlite_sql="""
         INSERT INTO harvest_batches (
-            batch_id, crop_id, batch_label, harvest_timestamp,
+            batch_id, organization_id, crop_id, batch_label, harvest_timestamp,
             initial_weight_kg, origin_label, origin_lat, origin_lon,
-            human_review_status, effective_quality_factor
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', ?)
+            human_review_status, effective_quality_factor, created_by_user_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', ?, ?)
         """,
         postgres_sql="""
         INSERT INTO harvest_batches (
-            batch_id, crop_id, batch_label, harvest_timestamp,
+            batch_id, organization_id, crop_id, batch_label, harvest_timestamp,
             initial_weight_kg, origin_label, origin_lat, origin_lon,
-            human_review_status, effective_quality_factor
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'pending_review', %s)
+            human_review_status, effective_quality_factor, created_by_user_id
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending_review', %s, %s)
         """,
         params=(
             batch.batch_id,
+            authorized.organization_id,
             batch.crop_id,
             clean_label,
             parsed_harvest.isoformat(),
@@ -82,6 +203,7 @@ def register_batch(
             batch.origin_lat,
             batch.origin_lon,
             batch.effective_quality_factor,
+            authorized.user_id,
         ),
     )
     conn.commit()

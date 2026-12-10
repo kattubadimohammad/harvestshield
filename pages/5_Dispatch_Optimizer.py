@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import pandas as pd
 import streamlit as st
 
+from harvestshield.authz import Permission, require_permission
 from harvestshield.domain.crop_registry import CropRegistry
 from harvestshield.domain.threshold_safety import HumanThresholdException
 from harvestshield.engine import (
@@ -20,10 +21,26 @@ from harvestshield.integrations.weather import (
     OpenMeteoClient, WeatherError, build_transit_weather_segments,
     get_weather_for_origin,
 )
+from harvestshield.ui.auth_gate import (
+    require_active_organization_context,
+    require_authenticated_session,
+    resolve_ui_authorization_context,
+)
 from harvestshield.ui.db_session import load_ui_config, ui_db_session
+from harvestshield.ui.batches import list_batches
 from harvestshield.ui.workflow_stepper import render_workflow_stepper
 
 st.title("Dispatch Optimizer")
+config = load_ui_config()
+session = require_authenticated_session(config)
+require_active_organization_context(session, config)
+try:
+    with ui_db_session(config) as auth_conn:
+        actor = resolve_ui_authorization_context(auth_conn, session)
+        require_permission(actor, Permission.DISPATCH_RUN, conn=auth_conn)
+except PermissionError as exc:
+    st.error(str(exc))
+    st.stop()
 render_workflow_stepper("optimizer")
 st.write("Compare eligible direct-to-market and cold-hub dispatch options using the deterministic HarvestShield engine.")
 st.warning(
@@ -31,17 +48,9 @@ st.warning(
     "They are not guaranteed prices, returns, or food-safety outcomes."
 )
 
-config = load_ui_config()
 with ui_db_session(config) as conn:
-    batch_rows = conn.execute(
-        """
-        SELECT batch_id, batch_label, crop_id, initial_weight_kg,
-               origin_label, origin_lat, origin_lon, effective_quality_factor,
-               ai_quality_factor, ai_confidence, ai_defect_severity, human_review_status
-        FROM harvest_batches
-        ORDER BY harvest_timestamp DESC, batch_label ASC
-        """
-    ).fetchall()
+    actor = resolve_ui_authorization_context(conn, session)
+    batch_rows = list_batches(conn, actor=actor)
     market_rows = conn.execute(
         """
         SELECT market_id, market_name, latitude, longitude,
@@ -109,6 +118,7 @@ if not market_rows:
 with ui_db_session(config) as obs_conn:
     obs_service = MandiPriceService(
         obs_conn,
+        actor=resolve_ui_authorization_context(obs_conn, session),
         fresh_ttl_hours=config.price_fresh_ttl_days * 24,
         stale_ttl_hours=config.price_stale_ttl_days * 24,
     )
@@ -309,11 +319,14 @@ if submitted:
             # Reuse the authoritative persisted-batch eligibility adapter; do not
             # reconstruct trusted quality fields independently in the page.
             batch_input = build_batch_input_from_stored_batch(
-                action_conn, str(batch_row["batch_id"])
+                action_conn,
+                str(batch_row["batch_id"]),
+                actor=resolve_ui_authorization_context(action_conn, session),
             )
 
             price_service = MandiPriceService(
                 action_conn,
+                actor=resolve_ui_authorization_context(action_conn, session),
                 fresh_ttl_hours=config.price_fresh_ttl_days * 24,
                 stale_ttl_hours=config.price_stale_ttl_days * 24,
             )
@@ -357,6 +370,7 @@ if submitted:
             weather_result, weather_warnings = get_weather_for_origin(
                 conn=action_conn,
                 client=OpenMeteoClient(),
+                actor=resolve_ui_authorization_context(action_conn, session),
                 latitude=batch_input.origin_lat,
                 longitude=batch_input.origin_lon,
                 now_utc=now_utc,
@@ -436,6 +450,8 @@ if submitted:
                 is_calibrated=False,
             )
             result = run_dispatch_optimization(
+                actor=resolve_ui_authorization_context(action_conn, session),
+                conn=action_conn,
                 batch=batch_input,
                 profile=crop_entry.profile,
                 params=crop_entry.parameters,
@@ -445,7 +461,11 @@ if submitted:
                 price_adj=price_adj,
                 evaluation_time=now_utc,
             )
-            saved_ids = save_recommendation_run(action_conn, result)
+            saved_ids = save_recommendation_run(
+                action_conn,
+                result,
+                actor=resolve_ui_authorization_context(action_conn, session),
+            )
             optimization_saved = True
     except (ValueError, MarketPriceError, WeatherError) as exc:
         st.error(f"Optimization was not run or saved: {exc}")
@@ -519,6 +539,8 @@ if submitted:
                         )
                     )
                 result = run_dispatch_optimization(
+                    actor=resolve_ui_authorization_context(action_conn, session),
+                    conn=action_conn,
                     batch=batch_input,
                     profile=crop_entry.profile,
                     params=crop_entry.parameters,

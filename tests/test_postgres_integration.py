@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from authz_test_utils import create_test_context
+from harvestshield.authz import Role
 from harvestshield.config import AppConfig
 from harvestshield.db import (
     EXPECTED_TABLES,
@@ -127,7 +129,11 @@ def test_health_check_sqlite_and_redacted_postgres_failure(tmp_path: Path) -> No
 
 
 def test_postgres_schema_covers_all_expected_tables_and_indexes() -> None:
-    joined = "\n".join(POSTGRES_SCHEMA_STATEMENTS)
+    from harvestshield.db.postgres_schema import POSTGRES_OPERATIONAL_DATA_OWNERSHIP_STATEMENTS
+
+    joined = "\n".join(
+        (*POSTGRES_SCHEMA_STATEMENTS, *POSTGRES_OPERATIONAL_DATA_OWNERSHIP_STATEMENTS)
+    )
     for table in EXPECTED_TABLES:
         assert f"CREATE TABLE IF NOT EXISTS {table}" in joined
     assert "CREATE TABLE IF NOT EXISTS schema_migrations" in joined
@@ -166,7 +172,7 @@ def test_live_postgres_integration_if_configured() -> None:
         ).fetchone()
         assert mig is not None
 
-        # 2. All 9 tables & key indexes exist in PostgreSQL
+        # 2. All expected tables & key indexes exist in PostgreSQL
         table_rows = conn.execute(
             """
             SELECT table_name FROM information_schema.tables
@@ -279,7 +285,12 @@ def test_live_postgres_integration_if_configured() -> None:
                         "accepted_unmodified",
                     ),
                 )
+            actor = create_test_context(
+                conn, username="dispatch_operator", role=Role.OPERATOR
+            )
             opt_res = run_dispatch_optimization(
+                actor=actor,
+                conn=conn,
                 batch=BatchInput(
                     batch_id=synth_batch_id,
                     crop_id="tomato_firm_ripe",
@@ -330,7 +341,7 @@ def test_live_postgres_integration_if_configured() -> None:
                 price_adj=PriceAdjustmentConfig(is_calibrated=False),
                 evaluation_time=now_utc,
             )
-            rec_ids = save_recommendation_run(conn, opt_res)
+            rec_ids = save_recommendation_run(conn, opt_res, actor=actor)
             assert len(rec_ids) == 1
             assert isinstance(rec_ids[0], int) and rec_ids[0] > 0
         finally:
@@ -359,6 +370,7 @@ def test_stage_b1_backend_helpers_and_sqlite_wrapper_parity(tmp_path: Path) -> N
         assert entry.param_id > 0
 
         now_utc = datetime.now(timezone.utc)
+        actor = create_test_context(conn, username="dispatch_operator", role=Role.OPERATOR)
         with conn:
             execute_backend_sql(
                 conn,
@@ -375,13 +387,14 @@ def test_stage_b1_backend_helpers_and_sqlite_wrapper_parity(tmp_path: Path) -> N
                 conn,
                 sqlite_sql="""
                 INSERT INTO harvest_batches (
-                    batch_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
+                    organization_id, batch_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
                     origin_label, origin_lat, origin_lon, effective_quality_factor,
                     ai_defect_severity, human_review_status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 postgres_sql="SELECT 1",
                 params=(
+                    actor.organization_id,
                     "b1_batch",
                     "tomato_firm_ripe",
                     "B1 Lot",
@@ -418,6 +431,8 @@ def test_stage_b1_backend_helpers_and_sqlite_wrapper_parity(tmp_path: Path) -> N
             assert isinstance(pk, int) and pk > 0
 
         opt_res = run_dispatch_optimization(
+            actor=actor,
+            conn=conn,
             batch=BatchInput(
                 batch_id="b1_batch",
                 crop_id="tomato_firm_ripe",
@@ -468,7 +483,7 @@ def test_stage_b1_backend_helpers_and_sqlite_wrapper_parity(tmp_path: Path) -> N
             price_adj=PriceAdjustmentConfig(is_calibrated=False),
             evaluation_time=now_utc,
         )
-        rec_ids = save_recommendation_run(conn, opt_res)
+        rec_ids = save_recommendation_run(conn, opt_res, actor=actor)
         assert len(rec_ids) == 1
         assert isinstance(rec_ids[0], int) and rec_ids[0] > 0
     finally:
@@ -517,12 +532,17 @@ def test_stage_b2_repositories_and_ui_helpers_dual_backend(tmp_path: Path) -> No
             )
 
     def _run_b2_workflow(conn):
+        operator = create_test_context(conn, username="b2_operator", role=Role.OPERATOR)
+        reviewer = create_test_context(
+            conn, username="b2_reviewer", role=Role.HUMAN_REVIEWER
+        )
         now_utc = datetime.now(timezone.utc)
         CropRegistry.seed_defaults(conn)
         mkt_id = "b2_test_mkt"
         verify_and_register_market(
             conn,
             _FakeCat(),
+            actor=operator,
             market_id=mkt_id,
             market_name="B2 Test Mandi",
             state_name="Karnataka",
@@ -533,6 +553,7 @@ def test_stage_b2_repositories_and_ui_helpers_dual_backend(tmp_path: Path) -> No
 
         batch_id = register_batch(
             conn,
+            actor=operator,
             crop_id="tomato_firm_ripe",
             batch_label="B2 Synth Lot",
             harvest_timestamp=now_utc.isoformat(),
@@ -541,7 +562,7 @@ def test_stage_b2_repositories_and_ui_helpers_dual_backend(tmp_path: Path) -> No
             origin_lat=13.1367,
             origin_lon=78.1292,
         )
-        pending = list_batches_pending_vision(conn)
+        pending = list_batches_pending_vision(conn, actor=operator)
         assert any(b["batch_id"] == batch_id for b in pending)
 
         raw = GeminiVisionRawAssessment(
@@ -580,10 +601,15 @@ def test_stage_b2_repositories_and_ui_helpers_dual_backend(tmp_path: Path) -> No
         )
         proposal = propose_uncalibrated_q_eff(assessed)
         persist_vision_assessment_for_batch(
-            conn, batch_id=batch_id, assessment=assessed, proposal=proposal
+            conn,
+            actor=operator,
+            batch_id=batch_id,
+            assessment=assessed,
+            proposal=proposal,
         )
         apply_human_vision_review(
             conn,
+            actor=reviewer,
             batch_id=batch_id,
             review=HumanQualityReview(
                 reviewer_id="rev-b2",
@@ -594,12 +620,12 @@ def test_stage_b2_repositories_and_ui_helpers_dual_backend(tmp_path: Path) -> No
                 reviewed_at=now_utc.isoformat(),
             ),
         )
-        audit = get_batch_vision_audit(conn, batch_id)
+        audit = get_batch_vision_audit(conn, batch_id, actor=reviewer)
         assert audit["human_review_status"] == "manually_overridden"
         assert audit["human_override_used"] == 1
         assert audit["effective_quality_factor"] == pytest.approx(0.88)
 
-        price_svc = MandiPriceService(conn)
+        price_svc = MandiPriceService(conn, actor=operator)
         price_id = price_svc._repo.upsert(
             NormalizedMandiPrice(
                 state="Karnataka",
@@ -649,6 +675,7 @@ def test_stage_b2_repositories_and_ui_helpers_dual_backend(tmp_path: Path) -> No
                     )
                 ],
             ),
+            actor=operator,
             batch_id=batch_id,
         )
         assert saved_w == 1
@@ -674,7 +701,29 @@ def test_stage_b2_repositories_and_ui_helpers_dual_backend(tmp_path: Path) -> No
         try:
             b_id, m_id = _run_b2_workflow(pg_conn)
             with pg_conn:
-                pg_conn.execute("DELETE FROM weather_observations WHERE batch_id = %s", (b_id,))
+                weather_ids = [
+                    row["weather_id"]
+                    for row in pg_conn.execute(
+                        "SELECT weather_id FROM batch_weather_associations WHERE batch_id = %s",
+                        (b_id,),
+                    ).fetchall()
+                ]
+                pg_conn.execute(
+                    "DELETE FROM batch_weather_associations WHERE batch_id = %s",
+                    (b_id,),
+                )
+                for weather_id in weather_ids:
+                    pg_conn.execute(
+                        """
+                        DELETE FROM weather_observations w
+                        WHERE weather_id = %s
+                          AND NOT EXISTS (
+                              SELECT 1 FROM batch_weather_associations a
+                              WHERE a.weather_id = w.weather_id
+                          )
+                        """,
+                        (weather_id,),
+                    )
                 pg_conn.execute("DELETE FROM mandi_prices WHERE market_id = %s", (m_id,))
                 pg_conn.execute("DELETE FROM harvest_batches WHERE batch_id = %s", (b_id,))
                 pg_conn.execute("DELETE FROM market_locations WHERE market_id = %s", (m_id,))
@@ -683,7 +732,7 @@ def test_stage_b2_repositories_and_ui_helpers_dual_backend(tmp_path: Path) -> No
 
 
 def test_stage_b3_ui_db_session_lifecycle_and_pages(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, auth_token_factory
 ) -> None:
     from streamlit.testing.v1 import AppTest
 
@@ -710,12 +759,18 @@ def test_stage_b3_ui_db_session_lifecycle_and_pages(
             raise RuntimeError("boom")
     assert captured_conn is not None and captured_conn._closed is True
 
+    token = auth_token_factory(db_path, role=Role.VIEWER)
+
     # Verify Overview and empty Reports & History render cleanly without credentials.
-    overview = AppTest.from_file(str(repo_root / "pages" / "1_Overview.py"), default_timeout=60).run(timeout=60)
+    overview = AppTest.from_file(str(repo_root / "pages" / "1_Overview.py"), default_timeout=60)
+    overview.session_state["auth_session_token"] = token
+    overview.run(timeout=60)
     assert not overview.exception
     assert any("SQLite (Local)" in cap.value for cap in overview.caption)
 
-    history = AppTest.from_file(str(repo_root / "pages" / "6_Reports_History.py"), default_timeout=60).run(timeout=60)
+    history = AppTest.from_file(str(repo_root / "pages" / "6_Reports_History.py"), default_timeout=60)
+    history.session_state["auth_session_token"] = token
+    history.run(timeout=60)
     assert not history.exception
     assert any("No registered batches are available yet." in info.value for info in history.info)
 
@@ -739,3 +794,551 @@ def test_stage_b3_ui_db_session_lifecycle_and_pages(
 
         pg_history = AppTest.from_file(str(repo_root / "pages" / "6_Reports_History.py"), default_timeout=60).run(timeout=60)
         assert not pg_history.exception
+
+
+def test_postgres_migration_initialization_caching_and_restart_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import harvestshield.db.connection as conn_mod
+    import harvestshield.db.postgres_schema as pg_schema_mod
+    from harvestshield.db.schema import clear_postgres_migration_cache
+
+    clear_postgres_migration_cache()
+    pg_url = "postgresql://postgres:SecretPass@db.example.com:5432/postgres"
+    cfg = AppConfig.from_env(database_url_override=pg_url)
+
+    opened_conns: list[object] = []
+    migration_calls = 0
+
+    class _FakeConn:
+        backend = "postgresql"
+
+        def close(self) -> None:
+            pass
+
+    def _fake_open(_url: str):
+        c = _FakeConn()
+        opened_conns.append(c)
+        return c
+
+    def _fake_migrate(_conn) -> list[str]:
+        nonlocal migration_calls
+        migration_calls += 1
+        return [POSTGRES_INITIAL_MIGRATION_VERSION]
+
+    monkeypatch.setattr(conn_mod, "open_postgres_connection", _fake_open)
+    monkeypatch.setattr(pg_schema_mod, "apply_postgres_migrations", _fake_migrate)
+
+    c1 = initialize_database_for_config(cfg)
+    c2 = initialize_database_for_config(cfg)
+    assert c1 is not c2
+    assert len(opened_conns) == 2
+    assert migration_calls == 1
+
+    # Simulated process restart clears the in-process cache.
+    clear_postgres_migration_cache()
+    initialize_database_for_config(cfg)
+    assert migration_calls == 2
+    clear_postgres_migration_cache()
+
+
+def test_postgres_migration_failure_not_cached_and_redacts_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import harvestshield.db.connection as conn_mod
+    import harvestshield.db.postgres_schema as pg_schema_mod
+    from harvestshield.db.schema import clear_postgres_migration_cache
+
+    clear_postgres_migration_cache()
+    pg_url = "postgresql://postgres:SuperSecret99@pg-host.example.com:5432/postgres"
+    cfg = AppConfig.from_env(database_url_override=pg_url)
+
+    attempts = 0
+    closed_flags: list[bool] = []
+
+    class _FakeConn:
+        backend = "postgresql"
+
+        def close(self) -> None:
+            closed_flags.append(True)
+
+    def _fake_migrate(_conn) -> list[str]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError(f"DDL error on {pg_url}")
+        return [POSTGRES_INITIAL_MIGRATION_VERSION]
+
+    monkeypatch.setattr(conn_mod, "open_postgres_connection", lambda _url: _FakeConn())
+    monkeypatch.setattr(pg_schema_mod, "apply_postgres_migrations", _fake_migrate)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        initialize_database_for_config(cfg)
+
+    assert "SuperSecret99" not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+    assert closed_flags == [True]
+    assert attempts == 1
+
+    # Retry must re-run migrations because the failed attempt was not cached.
+    initialize_database_for_config(cfg)
+    assert attempts == 2
+    clear_postgres_migration_cache()
+
+
+def test_apply_postgres_migrations_acquires_advisory_lock_and_skips_existing_version() -> None:
+    from harvestshield.db.postgres_schema import (
+        POSTGRES_AUTH_MIGRATION_VERSION,
+        POSTGRES_MIGRATION_LOCK_KEY,
+        POSTGRES_OPERATIONAL_DATA_OWNERSHIP_MIGRATION_VERSION,
+        POSTGRES_ORG_OWNERSHIP_MIGRATION_VERSION,
+        POSTGRES_RBAC_MIGRATION_VERSION,
+    )
+
+    executed: list[tuple[str, tuple[object, ...]]] = []
+    tx_events: list[str] = []
+
+    class _FakeResult:
+        def __init__(self, rows: list[dict[str, str]]) -> None:
+            self._rows = rows
+
+        def fetchall(self) -> list[dict[str, str]]:
+            return self._rows
+
+    class _FakePgConn:
+        backend = "postgresql"
+
+        def __enter__(self):
+            tx_events.append("enter")
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+            tx_events.append("rollback" if exc_type else "commit")
+            return False
+
+        def execute(self, sql: str, params: tuple[object, ...] = ()):
+            executed.append((sql.strip(), tuple(params)))
+            if "SELECT version FROM schema_migrations" in sql:
+                return _FakeResult(
+                    [
+                        {"version": POSTGRES_INITIAL_MIGRATION_VERSION},
+                        {"version": POSTGRES_AUTH_MIGRATION_VERSION},
+                        {"version": POSTGRES_RBAC_MIGRATION_VERSION},
+                        {"version": POSTGRES_ORG_OWNERSHIP_MIGRATION_VERSION},
+                        {"version": POSTGRES_OPERATIONAL_DATA_OWNERSHIP_MIGRATION_VERSION},
+                    ]
+                )
+            return _FakeResult([])
+
+    applied = apply_postgres_migrations(_FakePgConn())  # type: ignore[arg-type]
+    assert applied == []
+    assert tx_events == ["enter", "commit"]
+    assert executed[0] == ("SELECT pg_advisory_xact_lock(%s)", (POSTGRES_MIGRATION_LOCK_KEY,))
+    assert "CREATE TABLE IF NOT EXISTS schema_migrations" in executed[1][0]
+    assert "SELECT version FROM schema_migrations" in executed[2][0]
+    assert len(executed) == 3
+
+
+def test_apply_postgres_migrations_concurrent_initialization_and_rollback() -> None:
+    import threading
+
+    advisory_lock = threading.Lock()
+    committed_versions: set[str] = set()
+    ddl_runs = 0
+    barrier = threading.Barrier(2)
+
+    class _FakeResult:
+        def __init__(self, rows: list[dict[str, str]]) -> None:
+            self._rows = rows
+
+        def fetchall(self) -> list[dict[str, str]]:
+            return self._rows
+
+    class _ConcurrentPgConn:
+        backend = "postgresql"
+
+        def __init__(self, *, fail_on_ddl: bool = False) -> None:
+            self._fail_on_ddl = fail_on_ddl
+            self._pending_versions: set[str] = set()
+            self._locked = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+            if exc_type is None:
+                committed_versions.update(self._pending_versions)
+            self._pending_versions.clear()
+            if self._locked:
+                self._locked = False
+                advisory_lock.release()
+            return False
+
+        def execute(self, sql: str, params: tuple[object, ...] = ()):
+            nonlocal ddl_runs
+            if "pg_advisory_xact_lock" in sql:
+                advisory_lock.acquire()
+                self._locked = True
+                return _FakeResult([])
+            if "SELECT version FROM schema_migrations" in sql:
+                return _FakeResult([{"version": v} for v in committed_versions])
+            if "INSERT INTO schema_migrations" in sql and params:
+                self._pending_versions.add(str(params[0]))
+                return _FakeResult([])
+            if "CREATE TABLE IF NOT EXISTS crop_profiles" in sql:
+                if self._fail_on_ddl:
+                    raise RuntimeError("simulated DDL failure")
+                ddl_runs += 1
+            return _FakeResult([])
+
+    # First verify rollback on DDL failure leaves committed_versions empty.
+    with pytest.raises(RuntimeError, match="simulated DDL failure"):
+        apply_postgres_migrations(_ConcurrentPgConn(fail_on_ddl=True))  # type: ignore[arg-type]
+    assert committed_versions == set()
+    assert ddl_runs == 0
+
+    # Now run two concurrent initializations; advisory lock serializes them.
+    results: list[list[str]] = []
+    results_lock = threading.Lock()
+
+    def _worker() -> None:
+        barrier.wait(timeout=5)
+        res = apply_postgres_migrations(_ConcurrentPgConn())  # type: ignore[arg-type]
+        with results_lock:
+            results.append(res)
+
+    t1 = threading.Thread(target=_worker)
+    t2 = threading.Thread(target=_worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    from harvestshield.db.postgres_schema import (
+        POSTGRES_AUTH_MIGRATION_VERSION,
+        POSTGRES_OPERATIONAL_DATA_OWNERSHIP_MIGRATION_VERSION,
+        POSTGRES_ORG_OWNERSHIP_MIGRATION_VERSION,
+        POSTGRES_RBAC_MIGRATION_VERSION,
+    )
+
+    assert ddl_runs == 1
+    assert sorted(results) == [
+        [],
+        [
+            POSTGRES_INITIAL_MIGRATION_VERSION,
+            POSTGRES_AUTH_MIGRATION_VERSION,
+            POSTGRES_RBAC_MIGRATION_VERSION,
+            POSTGRES_ORG_OWNERSHIP_MIGRATION_VERSION,
+            POSTGRES_OPERATIONAL_DATA_OWNERSHIP_MIGRATION_VERSION,
+        ],
+    ]
+    assert POSTGRES_INITIAL_MIGRATION_VERSION in committed_versions
+    assert POSTGRES_AUTH_MIGRATION_VERSION in committed_versions
+    assert POSTGRES_RBAC_MIGRATION_VERSION in committed_versions
+    assert POSTGRES_ORG_OWNERSHIP_MIGRATION_VERSION in committed_versions
+    assert POSTGRES_OPERATIONAL_DATA_OWNERSHIP_MIGRATION_VERSION in committed_versions
+
+
+def test_postgres_operational_migration_failure_rolls_back_version_and_ddl() -> None:
+    from harvestshield.db.postgres_schema import (
+        POSTGRES_OPERATIONAL_DATA_OWNERSHIP_MIGRATION_VERSION,
+    )
+
+    committed_versions: set[str] = set()
+    pending_versions: set[str] = set()
+    events: list[str] = []
+
+    class _FakeResult:
+        def fetchall(self) -> list[dict[str, str]]:
+            return []
+
+    class _FailingPgConn:
+        backend = "postgresql"
+
+        def __enter__(self):
+            events.append("enter")
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+            if exc_type is None:
+                committed_versions.update(pending_versions)
+                events.append("commit")
+            else:
+                events.append("rollback")
+            pending_versions.clear()
+            return False
+
+        def execute(self, sql: str, params: tuple[object, ...] = ()):
+            if "CREATE TABLE IF NOT EXISTS organization_market_terms" in sql:
+                raise RuntimeError("simulated operational migration failure")
+            if "INSERT INTO schema_migrations" in sql and params:
+                pending_versions.add(str(params[0]))
+            return _FakeResult()
+
+    with pytest.raises(RuntimeError, match="simulated operational migration failure"):
+        apply_postgres_migrations(_FailingPgConn())  # type: ignore[arg-type]
+    assert events == ["enter", "rollback"]
+    assert committed_versions == set()
+    assert POSTGRES_OPERATIONAL_DATA_OWNERSHIP_MIGRATION_VERSION not in pending_versions
+
+
+def test_postgres_organization_ownership_ddl_is_explicit_and_fail_closed() -> None:
+    from harvestshield.db.postgres_schema import POSTGRES_ORG_OWNERSHIP_STATEMENTS
+
+    schema = "\n".join(POSTGRES_SCHEMA_STATEMENTS)
+    ownership_migration = "\n".join(POSTGRES_ORG_OWNERSHIP_STATEMENTS)
+
+    assert schema.index("CREATE TABLE IF NOT EXISTS organizations") < schema.index(
+        "CREATE TABLE IF NOT EXISTS harvest_batches"
+    )
+    assert "organization_id TEXT NOT NULL REFERENCES organizations(org_id)" in schema
+    assert "FOREIGN KEY (organization_id, batch_id)" in schema
+    assert "organization_id TEXT NOT NULL DEFAULT" not in schema
+    assert "CHECK (organization_id IS NOT NULL) NOT VALID" in ownership_migration
+    assert "harvestshield_prevent_recommendation_owner_change" in ownership_migration
+    assert "FOREIGN KEY (organization_id, batch_id)" in ownership_migration
+    assert "legacy_organization_ownership" in ownership_migration
+    assert "legacy_ownership_quarantine" in ownership_migration
+
+
+def test_postgres_operational_data_migration_is_additive_and_scoped() -> None:
+    from harvestshield.db.postgres_schema import (
+        LATEST_POSTGRES_MIGRATION_VERSION,
+        POSTGRES_OPERATIONAL_DATA_OWNERSHIP_MIGRATION_VERSION,
+        POSTGRES_OPERATIONAL_DATA_OWNERSHIP_STATEMENTS,
+    )
+
+    migration = "\n".join(POSTGRES_OPERATIONAL_DATA_OWNERSHIP_STATEMENTS)
+    assert POSTGRES_OPERATIONAL_DATA_OWNERSHIP_MIGRATION_VERSION == "0005_operational_data_ownership"
+    assert LATEST_POSTGRES_MIGRATION_VERSION == POSTGRES_OPERATIONAL_DATA_OWNERSHIP_MIGRATION_VERSION
+    for table in (
+        "batch_weather_associations",
+        "organization_buyer_quotes",
+        "organization_market_terms",
+        "organization_facility_offers",
+    ):
+        assert f"CREATE TABLE IF NOT EXISTS {table}" in migration
+    assert "FOREIGN KEY (organization_id, batch_id)" in migration
+    assert "weather_source_mode IN ('api_observed_forecast', 'cached_api_snapshot')" in migration
+    assert "to_jsonb(w)::text" in migration
+    assert "weather_source_mode = 'user_override_assumption' AND batch_id IS NOT NULL" in migration
+    assert "ON CONFLICT (source_table, source_key, source_component) DO NOTHING" in migration
+    assert "DROP COLUMN" not in migration
+    assert "DELETE FROM weather_observations" not in migration
+    assert "UPDATE weather_observations SET batch_id = NULL WHERE batch_id IS NOT NULL" in migration
+    assert "CHECK (batch_id IS NULL)" in migration
+    assert "default_commission_pct" in migration
+    assert "user_buyer_quote" in migration
+    assert "cold_storage_facilities" in migration
+
+
+def test_postgres_ownership_finalization_preserves_quarantined_rows() -> None:
+    from harvestshield.db.postgres_schema import finalize_postgres_organization_ownership
+
+    statements: list[str] = []
+
+    class _Result:
+        def __init__(self, row: dict[str, int]) -> None:
+            self._row = row
+
+        def fetchone(self) -> dict[str, int]:
+            return self._row
+
+    class _Connection:
+        backend = "postgresql"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+            return False
+
+        def execute(self, sql: str, params: tuple[object, ...] = ()) -> _Result:
+            statements.append(sql)
+            if "unclassified_count" in sql:
+                return _Result({"unclassified_count": 0, "null_count": 1})
+            if "SELECT COUNT(*) AS count" in sql:
+                return _Result({"count": 0})
+            return _Result({})
+
+    finalize_postgres_organization_ownership(_Connection())  # type: ignore[arg-type]
+
+    assert any("harvestshield_require_ownership_or_quarantine" in sql for sql in statements)
+    assert any("legacy_organization_ownership" in sql for sql in statements)
+    assert not any("SET NOT NULL" in sql for sql in statements)
+
+
+def test_sqlite_initialization_preserved_alongside_postgres_cache(tmp_path: Path) -> None:
+    db_path = tmp_path / "sqlite_preserved.db"
+    cfg = AppConfig.from_env(db_path_override=db_path, database_url_override="")
+    conn = initialize_database_for_config(cfg)
+    try:
+        assert conn.backend == "sqlite"
+        tables = {
+            row["name"]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        for expected in EXPECTED_TABLES:
+            assert expected in tables
+    finally:
+        conn.close()
+
+
+def test_postgres_migration_force_migrate_bypasses_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import harvestshield.db.connection as conn_mod
+    import harvestshield.db.postgres_schema as pg_schema_mod
+    from harvestshield.db.schema import clear_postgres_migration_cache
+
+    clear_postgres_migration_cache()
+    pg_url = "postgresql://postgres:SecretPass@db.example.com:5432/postgres"
+    cfg = AppConfig.from_env(database_url_override=pg_url)
+
+    migration_calls = 0
+
+    class _FakeConn:
+        backend = "postgresql"
+
+        def close(self) -> None:
+            pass
+
+    def _fake_migrate(_conn) -> list[str]:
+        nonlocal migration_calls
+        migration_calls += 1
+        return []
+
+    monkeypatch.setattr(conn_mod, "open_postgres_connection", lambda _url: _FakeConn())
+    monkeypatch.setattr(pg_schema_mod, "apply_postgres_migrations", _fake_migrate)
+
+    initialize_database_for_config(cfg)
+    assert migration_calls == 1
+
+    initialize_database_for_config(cfg)
+    assert migration_calls == 1
+
+    initialize_database_for_config(cfg, force_migrate=True)
+    assert migration_calls == 2
+    clear_postgres_migration_cache()
+
+
+def test_concurrent_initialize_database_for_config_connections_and_failure_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify concurrent initialize_database_for_config() using simulated connections."""
+    import threading
+    import harvestshield.db.connection as conn_mod
+    import harvestshield.db.postgres_schema as pg_schema_mod
+    from harvestshield.db.schema import clear_postgres_migration_cache
+
+    clear_postgres_migration_cache()
+    pg_url = "postgresql://postgres:SecretPass@db.example.com:5432/postgres"
+    cfg = AppConfig.from_env(database_url_override=pg_url)
+
+    should_fail = True
+    barrier = threading.Barrier(2)
+    migration_calls = 0
+    calls_lock = threading.Lock()
+
+    class _IndependentConn:
+        backend = "postgresql"
+
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    def _fake_migrate(_conn) -> list[str]:
+        nonlocal migration_calls
+        with calls_lock:
+            migration_calls += 1
+        if should_fail:
+            raise RuntimeError(f"transient failure on {pg_url}")
+        return [POSTGRES_INITIAL_MIGRATION_VERSION]
+
+    monkeypatch.setattr(conn_mod, "open_postgres_connection", lambda _url: _IndependentConn())
+    monkeypatch.setattr(pg_schema_mod, "apply_postgres_migrations", _fake_migrate)
+
+    # 1. Concurrent failures must not populate the migration cache.
+    errors: list[Exception] = []
+    errors_lock = threading.Lock()
+
+    def _failing_worker() -> None:
+        barrier.wait(timeout=5)
+        try:
+            initialize_database_for_config(cfg)
+        except Exception as exc:
+            with errors_lock:
+                errors.append(exc)
+
+    t1 = threading.Thread(target=_failing_worker)
+    t2 = threading.Thread(target=_failing_worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    assert len(errors) == 2
+    assert all("SecretPass" not in str(e) for e in errors)
+
+    # 2. Concurrent successes return independent connections and populate the cache.
+    should_fail = False
+    conns: list[object] = []
+    conns_lock = threading.Lock()
+
+    def _success_worker() -> None:
+        barrier.wait(timeout=5)
+        c = initialize_database_for_config(cfg)
+        with conns_lock:
+            conns.append(c)
+
+    t3 = threading.Thread(target=_success_worker)
+    t4 = threading.Thread(target=_success_worker)
+    t3.start()
+    t4.start()
+    t3.join(timeout=10)
+    t4.join(timeout=10)
+
+    assert len(conns) == 2
+    assert conns[0] is not conns[1]
+
+    # 3. Subsequent call uses the populated cache without re-running migrations.
+    calls_before = migration_calls
+    c5 = initialize_database_for_config(cfg)
+    assert c5 is not None
+    assert migration_calls == calls_before
+    clear_postgres_migration_cache()
+
+
+def test_postgres_migration_statements_parse_with_empty_params_in_psycopg3() -> None:
+    """Validate all PostgreSQL DDL statements with Psycopg 3's empty-tuple parser.
+
+    DatabaseConnection.execute(sql, params=()) passes an empty tuple to psycopg,
+    which parses `%` placeholders. Uses psycopg._queries.PostgresQuery offline so
+    literal `%` regressions (e.g. PL/pgSQL RAISE EXCEPTION) are caught without a live DB.
+    """
+    psycopg = pytest.importorskip("psycopg")
+    from psycopg import adapt
+    from psycopg._queries import PostgresQuery
+
+    from harvestshield.db.postgres_schema import (
+        POSTGRES_AUTH_STATEMENTS,
+        POSTGRES_RBAC_STATEMENTS,
+    )
+
+    converted_queries: list[bytes] = []
+    for stmt in POSTGRES_SCHEMA_STATEMENTS + POSTGRES_AUTH_STATEMENTS + POSTGRES_RBAC_STATEMENTS:
+        query = PostgresQuery(adapt.Transformer())
+        try:
+            query.convert(stmt, ())
+        except psycopg.ProgrammingError as exc:  # pragma: no cover - regression guard
+            pytest.fail(f"Psycopg 3 failed to parse migration DDL with empty params: {exc}")
+        converted_queries.append(query.query)
+
+    assert any(
+        b"auth_events is append-only; % is not permitted" in q
+        for q in converted_queries
+    )

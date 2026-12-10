@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from harvestshield.authz.models import AuthorizationContext, Permission
+from harvestshield.authz.service import require_permission
 from harvestshield.db.connection import execute_backend_sql
 
 
@@ -47,6 +49,7 @@ def verify_and_register_market(
     conn: Any,
     client: MarketCatalogueClient,
     *,
+    actor: AuthorizationContext | None = None,
     market_id: str,
     market_name: str,
     state_name: str,
@@ -63,6 +66,7 @@ def verify_and_register_market(
     one exact market, state, and commodity match. Coordinates must be explicitly
     supplied by the caller and are never fabricated.
     """
+    require_permission(actor, Permission.MARKET_WEATHER_FETCH, conn=conn)
     clean_market_id = market_id.strip()
     clean_market_name = market_name.strip()
     clean_state = state_name.strip()
@@ -170,11 +174,14 @@ def verify_and_register_market(
 def verify_and_configure_kolar_market(
     conn: Any,
     client: MarketCatalogueClient,
+    *,
+    actor: AuthorizationContext | None = None,
 ) -> MarketBootstrapResult:
     """Resolve Kolar APMC against the live AGMARKNET catalogue, then upsert it."""
     return verify_and_register_market(
         conn,
         client,
+        actor=actor,
         market_id=str(KOLAR_APMC["market_id"]),
         market_name=str(KOLAR_APMC["market_name"]),
         state_name=str(KOLAR_APMC["state_name"]),

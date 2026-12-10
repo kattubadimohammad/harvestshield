@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
+
+from authz_test_utils import create_test_admin_context, create_test_context
+from harvestshield.authz import AuthorizationContext, Role, assign_organization_role
 import requests
 
 from harvestshield.domain.crop_registry import CropRegistry
@@ -30,10 +34,17 @@ from harvestshield.integrations.weather import (
     WeatherValidationError,
     build_transit_weather_segments,
     get_weather_for_origin,
+    load_batch_weather_associations,
     load_cached_weather,
     parse_open_meteo_payload,
     save_weather_observations,
 )
+from harvestshield.integrations.weather.models import (
+    HourlyWeatherPoint,
+    WeatherFetchResult,
+    WeatherSourceMode,
+)
+from harvestshield.ui.batches import register_batch
 
 
 class _StubResponse:
@@ -226,6 +237,7 @@ def test_timezone_normalization_from_offset() -> None:
 def test_sqlite_persistence_and_fresh_stale_unavailable_cache(
     seeded_conn: sqlite3.Connection,
 ) -> None:
+    actor = create_test_context(seeded_conn, username="weather_operator", role=Role.OPERATOR)
     fetch_time = datetime(2026, 11, 28, 5, 0, tzinfo=timezone.utc)
     live_session = _StubSession([_StubResponse(200, _sample_open_meteo_payload())])
     client_live = OpenMeteoClient(
@@ -237,18 +249,20 @@ def test_sqlite_persistence_and_fresh_stale_unavailable_cache(
     seeded_conn.execute(
         """
         INSERT INTO harvest_batches (
-            batch_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
+            organization_id, batch_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
             origin_label, origin_lat, origin_lon, effective_quality_factor
         ) VALUES (
-            'batch_wx_1', 'tomato_firm_ripe', 'Lot Wx', '2026-11-28T05:00:00Z', 1000.0,
+            ?, 'batch_wx_1', 'tomato_firm_ripe', 'Lot Wx', '2026-11-28T05:00:00Z', 1000.0,
             'Baramati', 18.15, 74.58, 0.90
         )
-        """
+        """,
+        (actor.organization_id,),
     )
 
     live_res, live_warnings = get_weather_for_origin(
         conn=seeded_conn,
         client=client_live,
+        actor=actor,
         latitude=18.15,
         longitude=74.58,
         now_utc=fetch_time,
@@ -269,6 +283,7 @@ def test_sqlite_persistence_and_fresh_stale_unavailable_cache(
     fresh_res, fresh_warnings = get_weather_for_origin(
         conn=seeded_conn,
         client=failing_client,
+        actor=actor,
         latitude=18.15,
         longitude=74.58,
         now_utc=fetch_time + timedelta(hours=2),
@@ -284,6 +299,7 @@ def test_sqlite_persistence_and_fresh_stale_unavailable_cache(
     stale_res, stale_warnings = get_weather_for_origin(
         conn=seeded_conn,
         client=failing_client,
+        actor=actor,
         latitude=18.15,
         longitude=74.58,
         now_utc=fetch_time + timedelta(hours=6),
@@ -309,6 +325,7 @@ def test_sqlite_persistence_and_fresh_stale_unavailable_cache(
         get_weather_for_origin(
             conn=seeded_conn,
             client=failing_client,
+            actor=actor,
             latitude=18.15,
             longitude=74.58,
             now_utc=fetch_time + timedelta(hours=13),
@@ -320,6 +337,7 @@ def test_sqlite_persistence_and_fresh_stale_unavailable_cache(
 def test_weather_segment_mapping_and_milestone2_engine_integration(
     seeded_conn: sqlite3.Connection,
 ) -> None:
+    actor = create_test_context(seeded_conn, username="weather_operator", role=Role.OPERATOR)
     fetch_time = datetime(2026, 11, 28, 5, 0, tzinfo=timezone.utc)
     fetched = parse_open_meteo_payload(
         payload=_sample_open_meteo_payload(),
@@ -327,7 +345,7 @@ def test_weather_segment_mapping_and_milestone2_engine_integration(
         origin_longitude=74.58,
         fetched_at=fetch_time,
     )
-    save_weather_observations(seeded_conn, fetched)
+    save_weather_observations(seeded_conn, fetched, actor=actor)
 
     # Simulate stale cache fallback at 6h -> slice 06:30Z for 2.5h (0.5h @06Z, 1.0h @07Z, 1.0h @08Z).
     cached_stale = load_cached_weather(
@@ -372,16 +390,19 @@ def test_weather_segment_mapping_and_milestone2_engine_integration(
     seeded_conn.execute(
         """
         INSERT INTO harvest_batches (
-            batch_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
+            organization_id, batch_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
             origin_label, origin_lat, origin_lon, effective_quality_factor
         ) VALUES (
-            'batch_m3_int', 'tomato_firm_ripe', 'M3 Integration Lot', '2026-11-28T06:00:00Z', 1000.0,
+            ?, 'batch_m3_int', 'tomato_firm_ripe', 'M3 Integration Lot', '2026-11-28T06:00:00Z', 1000.0,
             'Baramati', 18.15, 74.58, 0.90
         )
-        """
+        """,
+        (actor.organization_id,),
     )
 
     run_res = run_dispatch_optimization(
+        actor=actor,
+        conn=seeded_conn,
         batch=BatchInput(
             batch_id="batch_m3_int",
             crop_id="tomato_firm_ripe",
@@ -437,7 +458,7 @@ def test_weather_segment_mapping_and_milestone2_engine_integration(
     assert opt.weather_audit is not None
     assert opt.weather_audit["crate_heat_offset_c"] == 2.0
 
-    save_recommendation_run(seeded_conn, run_res)
+    save_recommendation_run(seeded_conn, run_res, actor=actor)
     row = seeded_conn.execute(
         "SELECT input_snapshot_json FROM dispatch_recommendations WHERE run_id = 'run_m3_weather_01'"
     ).fetchone()
@@ -447,6 +468,7 @@ def test_weather_segment_mapping_and_milestone2_engine_integration(
 
 
 def test_fresh_cache_without_window_coverage_rejected(seeded_conn: sqlite3.Connection) -> None:
+    actor = create_test_context(seeded_conn, username="weather_operator", role=Role.OPERATOR)
     fetch_time = datetime(2026, 11, 28, 5, 0, tzinfo=timezone.utc)
     fetched = parse_open_meteo_payload(
         payload=_sample_open_meteo_payload(),  # covers 06:00Z..09:00Z only
@@ -454,7 +476,7 @@ def test_fresh_cache_without_window_coverage_rejected(seeded_conn: sqlite3.Conne
         origin_longitude=74.58,
         fetched_at=fetch_time,
     )
-    save_weather_observations(seeded_conn, fetched)
+    save_weather_observations(seeded_conn, fetched, actor=actor)
 
     # Cache is only 30 minutes old (within 3h TTL), but requested transit window is 12:00Z..14:00Z.
     check_time = fetch_time + timedelta(minutes=30)
@@ -480,6 +502,7 @@ def test_fresh_cache_without_window_coverage_rejected(seeded_conn: sqlite3.Conne
         get_weather_for_origin(
             conn=seeded_conn,
             client=failing_client,
+            actor=actor,
             latitude=18.15,
             longitude=74.58,
             now_utc=check_time,
@@ -489,6 +512,7 @@ def test_fresh_cache_without_window_coverage_rejected(seeded_conn: sqlite3.Conne
 
 
 def test_partial_null_handling_outside_vs_inside_window(seeded_conn: sqlite3.Connection) -> None:
+    actor = create_test_context(seeded_conn, username="weather_operator", role=Role.OPERATOR)
     fetch_time = datetime(2026, 11, 28, 5, 30, tzinfo=timezone.utc)
     window_start = datetime(2026, 11, 28, 6, 0, tzinfo=timezone.utc)
 
@@ -504,6 +528,7 @@ def test_partial_null_handling_outside_vs_inside_window(seeded_conn: sqlite3.Con
     res, warnings = get_weather_for_origin(
         conn=seeded_conn,
         client=client_outside,
+        actor=actor,
         latitude=18.15,
         longitude=74.58,
         now_utc=fetch_time,
@@ -545,6 +570,345 @@ def test_partial_null_handling_outside_vs_inside_window(seeded_conn: sqlite3.Con
             required_duration_hours=2.0,
             allow_nulls_outside_window=True,
         )
+
+
+def test_unauthorized_weather_fetch_never_calls_provider(seeded_conn: sqlite3.Connection) -> None:
+    from unittest.mock import Mock
+
+    viewer = create_test_context(seeded_conn, username="weather_viewer", role=Role.VIEWER)
+    client = Mock()
+    with pytest.raises(PermissionError, match="market_weather_fetch"):
+        get_weather_for_origin(
+            conn=seeded_conn,
+            client=client,
+            actor=viewer,
+            latitude=18.15,
+            longitude=74.58,
+            now_utc=datetime.now(timezone.utc),
+        )
+    client.fetch_hourly_forecast.assert_not_called()
+    assert seeded_conn.execute(
+        "SELECT COUNT(*) FROM weather_observations"
+    ).fetchone()[0] == 0
+
+
+def _create_second_organization_operator(
+    conn: sqlite3.Connection,
+) -> AuthorizationContext:
+    admin = create_test_admin_context(conn)
+    actor = create_test_context(
+        conn, username="weather_org_b_operator", role=Role.OPERATOR
+    )
+    conn.execute(
+        "INSERT INTO organizations (org_id, slug, name) VALUES ('weather-org-b', 'weather-org-b', 'Weather Org B')"
+    )
+    assign_organization_role(
+        conn,
+        actor=admin,
+        target_user_id=actor.user_id,
+        organization_id="weather-org-b",
+        role=Role.OPERATOR,
+    )
+    return replace(
+        actor,
+        organization_id="weather-org-b",
+        organization_status="active",
+        role=Role.OPERATOR,
+    )
+
+
+def _weather_fetch_result(
+    *,
+    fetched_at: datetime,
+    temperature: float = 25.0,
+    weather_source_mode: WeatherSourceMode = "api_observed_forecast",
+) -> WeatherFetchResult:
+    return WeatherFetchResult(
+        origin_latitude=18.15,
+        origin_longitude=74.58,
+        fetched_at=fetched_at,
+        freshness_status="live",
+        weather_source_mode=weather_source_mode,
+        observations=(
+            HourlyWeatherPoint(
+                forecast_hour_utc=datetime(2026, 11, 28, 6, 0, tzinfo=timezone.utc),
+                temperature_2m_c=temperature,
+                relative_humidity_pct=70,
+            ),
+        ),
+    )
+
+
+def test_weather_associations_are_private_while_cache_is_shared(
+    seeded_conn: sqlite3.Connection,
+) -> None:
+    from unittest.mock import Mock
+
+    from harvestshield.authz import DEFAULT_PILOT_ORG_ID
+
+    actor_a = create_test_context(
+        seeded_conn, username="weather_org_a_operator", role=Role.OPERATOR
+    )
+    actor_b = _create_second_organization_operator(seeded_conn)
+    assert actor_a.organization_id == DEFAULT_PILOT_ORG_ID
+
+    batch_a = register_batch(
+        seeded_conn,
+        actor=actor_a,
+        crop_id="tomato_firm_ripe",
+        batch_label="Org A weather batch",
+        harvest_timestamp="2026-11-28T05:00:00Z",
+        initial_weight_kg=100,
+        origin_label="Baramati",
+        origin_lat=18.15,
+        origin_lon=74.58,
+    )
+    batch_a_second = register_batch(
+        seeded_conn,
+        actor=actor_a,
+        crop_id="tomato_firm_ripe",
+        batch_label="Org A second weather batch",
+        harvest_timestamp="2026-11-28T05:01:00Z",
+        initial_weight_kg=100,
+        origin_label="Baramati",
+        origin_lat=18.15,
+        origin_lon=74.58,
+    )
+    batch_b = register_batch(
+        seeded_conn,
+        actor=actor_b,
+        crop_id="tomato_firm_ripe",
+        batch_label="Org B weather batch",
+        harvest_timestamp="2026-11-28T05:02:00Z",
+        initial_weight_kg=100,
+        origin_label="Baramati",
+        origin_lat=18.15,
+        origin_lon=74.58,
+    )
+
+    fetched_at = datetime(2026, 11, 28, 5, 0, tzinfo=timezone.utc)
+    first = _weather_fetch_result(fetched_at=fetched_at)
+    association_start = datetime.now(timezone.utc)
+    assert save_weather_observations(
+        seeded_conn, first, actor=actor_a, batch_id=batch_a
+    ) == 1
+    association_end = datetime.now(timezone.utc)
+    shared_row = seeded_conn.execute(
+        "SELECT weather_id, batch_id FROM weather_observations"
+    ).fetchone()
+    assert shared_row["batch_id"] is None
+    first_associations = load_batch_weather_associations(
+        seeded_conn, actor=actor_a, batch_id=batch_a
+    )
+    assert len(first_associations) == 1
+    associated_at = datetime.fromisoformat(
+        first_associations[0]["associated_at"].replace("Z", "+00:00")
+    )
+    assert association_start <= associated_at <= association_end
+    shared_weather_id = first_associations[0]["weather_id"]
+
+    denied_client = Mock()
+    before_denied = (
+        seeded_conn.execute("SELECT COUNT(*) FROM weather_observations").fetchone()[0],
+        seeded_conn.execute("SELECT COUNT(*) FROM batch_weather_associations").fetchone()[0],
+        seeded_conn.execute(
+            "SELECT fetched_at FROM weather_observations WHERE weather_id = ?",
+            (shared_weather_id,),
+        ).fetchone()["fetched_at"],
+    )
+    with pytest.raises(PermissionError, match="batch is unavailable"):
+        get_weather_for_origin(
+            conn=seeded_conn,
+            client=denied_client,
+            actor=actor_b,
+            latitude=18.15,
+            longitude=74.58,
+            now_utc=fetched_at,
+            batch_id=batch_a,
+        )
+    denied_client.fetch_hourly_forecast.assert_not_called()
+    with pytest.raises(PermissionError, match="batch is unavailable"):
+        save_weather_observations(
+            seeded_conn,
+            _weather_fetch_result(
+                fetched_at=fetched_at + timedelta(minutes=5), temperature=29
+            ),
+            actor=actor_b,
+            batch_id=batch_a,
+        )
+    after_denied = (
+        seeded_conn.execute("SELECT COUNT(*) FROM weather_observations").fetchone()[0],
+        seeded_conn.execute("SELECT COUNT(*) FROM batch_weather_associations").fetchone()[0],
+        seeded_conn.execute(
+            "SELECT fetched_at FROM weather_observations WHERE weather_id = ?",
+            (shared_weather_id,),
+        ).fetchone()["fetched_at"],
+    )
+    assert after_denied == before_denied
+
+    # A cache conflict updates only public observation values; prior links remain intact.
+    second = _weather_fetch_result(
+        fetched_at=fetched_at + timedelta(minutes=10), temperature=27
+    )
+    save_weather_observations(
+        seeded_conn, second, actor=actor_a, batch_id=batch_a_second
+    )
+    save_weather_observations(
+        seeded_conn, second, actor=actor_b, batch_id=batch_b
+    )
+    assert seeded_conn.execute(
+        "SELECT COUNT(*) FROM weather_observations"
+    ).fetchone()[0] == 1
+    assert seeded_conn.execute(
+        "SELECT temperature_2m_c FROM weather_observations WHERE weather_id = ?",
+        (shared_weather_id,),
+    ).fetchone()["temperature_2m_c"] == 27
+    assert len(load_batch_weather_associations(
+        seeded_conn, actor=actor_a, batch_id=batch_a
+    )) == 1
+    assert len(load_batch_weather_associations(
+        seeded_conn, actor=actor_a, batch_id=batch_a_second
+    )) == 1
+    assert len(load_batch_weather_associations(
+        seeded_conn, actor=actor_b, batch_id=batch_b
+    )) == 1
+
+    with pytest.raises(PermissionError):
+        load_batch_weather_associations(
+            seeded_conn, actor=actor_a, batch_id=batch_b
+        )
+    with pytest.raises(PermissionError):
+        load_batch_weather_associations(
+            seeded_conn, actor=actor_b, batch_id=batch_a
+        )
+    cache = load_cached_weather(
+        seeded_conn,
+        latitude=18.15,
+        longitude=74.58,
+        now_utc=fetched_at + timedelta(minutes=15),
+    )
+    assert cache is not None
+    cache_data = cache.model_dump()
+    assert "weather_id" not in cache_data and "batch_id" not in cache_data
+
+    with pytest.raises(ValueError, match="transient"):
+        save_weather_observations(
+            seeded_conn,
+            _weather_fetch_result(
+                fetched_at=fetched_at,
+                weather_source_mode="user_override_assumption",
+            ),
+            actor=actor_a,
+        )
+    assert seeded_conn.execute(
+        "SELECT COUNT(*) FROM weather_observations"
+    ).fetchone()[0] == 1
+
+
+def test_weather_request_preflight_does_not_lock_batch_during_external_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    import harvestshield.integrations.weather.repository as weather_repository
+
+    class _Result:
+        def fetchone(self) -> dict[str, int]:
+            return {"exists": 1}
+
+    class _PostgresConnection:
+        backend = "postgresql"
+
+        def execute(self, sql: str, params: tuple[object, ...] = ()) -> _Result:
+            assert "FOR UPDATE" not in sql
+            return _Result()
+
+    class _Actor:
+        organization_id = "org-a"
+
+    actor = _Actor()
+    result = _weather_fetch_result(fetched_at=datetime.now(timezone.utc))
+    client = Mock()
+    client.fetch_hourly_forecast.return_value = result
+    monkeypatch.setattr(weather_repository, "_require_weather_actor", lambda *_args: actor)
+    monkeypatch.setattr(weather_repository, "save_weather_observations", Mock())
+
+    actual, _ = get_weather_for_origin(
+        conn=_PostgresConnection(),
+        client=client,
+        actor=actor,
+        latitude=18.15,
+        longitude=74.58,
+        now_utc=datetime.now(timezone.utc),
+        batch_id="batch-a",
+    )
+
+    assert actual is result
+    client.fetch_hourly_forecast.assert_called_once()
+
+
+def test_invalid_weather_contexts_are_denied_before_api_or_weather_writes(
+    seeded_conn: sqlite3.Connection,
+) -> None:
+    from unittest.mock import Mock
+
+    viewer = create_test_context(
+        seeded_conn, username="weather_denied_viewer", role=Role.VIEWER
+    )
+    revoked = create_test_context(
+        seeded_conn, username="weather_revoked_operator", role=Role.OPERATOR
+    )
+    platform_admin = create_test_admin_context(seeded_conn)
+    seeded_conn.execute(
+        "UPDATE organization_memberships SET status = 'revoked' WHERE user_id = ?",
+        (revoked.user_id,),
+    )
+
+    denied_contexts = [None, viewer, platform_admin, revoked]
+    request_time = datetime.now(timezone.utc)
+    for context in denied_contexts:
+        client = Mock()
+        with pytest.raises(PermissionError):
+            get_weather_for_origin(
+                conn=seeded_conn,
+                client=client,
+                actor=context,
+                latitude=18.15,
+                longitude=74.58,
+                now_utc=request_time,
+            )
+        client.fetch_hourly_forecast.assert_not_called()
+        assert seeded_conn.execute(
+            "SELECT COUNT(*) FROM weather_observations"
+        ).fetchone()[0] == 0
+        assert seeded_conn.execute(
+            "SELECT COUNT(*) FROM batch_weather_associations"
+        ).fetchone()[0] == 0
+
+    suspended = create_test_context(
+        seeded_conn, username="weather_suspended_operator", role=Role.OPERATOR
+    )
+    seeded_conn.execute(
+        "UPDATE organizations SET status = 'suspended' WHERE org_id = ?",
+        (suspended.organization_id,),
+    )
+    client = Mock()
+    with pytest.raises(PermissionError):
+        get_weather_for_origin(
+            conn=seeded_conn,
+            client=client,
+            actor=suspended,
+            latitude=18.15,
+            longitude=74.58,
+            now_utc=request_time,
+        )
+    client.fetch_hourly_forecast.assert_not_called()
+    assert seeded_conn.execute(
+        "SELECT COUNT(*) FROM weather_observations"
+    ).fetchone()[0] == 0
+    assert seeded_conn.execute(
+        "SELECT COUNT(*) FROM auth_events WHERE event_type = 'authorization_denied'"
+    ).fetchone()[0] >= 5
 
 
 def test_timestamp_alignment_utc_rollover_no_gaps_or_overlaps() -> None:

@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import pandas as pd
 import streamlit as st
 
+from harvestshield.authz import Permission, require_permission
 from harvestshield.integrations.market_prices import AgmarknetV2Client, MandiPriceService
 from harvestshield.integrations.market_prices.exceptions import MarketPriceError
 from harvestshield.integrations.market_prices.market_registry import (
@@ -21,10 +22,26 @@ from harvestshield.integrations.weather import (
     WeatherError,
     get_weather_for_origin,
 )
+from harvestshield.ui.auth_gate import (
+    require_active_organization_context,
+    require_authenticated_session,
+    resolve_ui_authorization_context,
+)
 from harvestshield.ui.db_session import load_ui_config, ui_db_session
+from harvestshield.ui.batches import list_batches
 from harvestshield.ui.workflow_stepper import render_workflow_stepper
 
 st.title("Market & Weather")
+config = load_ui_config()
+session = require_authenticated_session(config)
+require_active_organization_context(session, config)
+try:
+    with ui_db_session(config) as auth_conn:
+        actor = resolve_ui_authorization_context(auth_conn, session)
+        require_permission(actor, Permission.MARKET_WEATHER_FETCH, conn=auth_conn)
+except PermissionError as exc:
+    st.error(str(exc))
+    st.stop()
 render_workflow_stepper("market")
 st.write("Review mandi price observations and origin-anchored weather for a registered batch.")
 st.caption(
@@ -32,17 +49,22 @@ st.caption(
     "Origin weather is a proxy for the harvest location, not route-wide weather telemetry."
 )
 
-config = load_ui_config()
 try:
     with ui_db_session(config) as conn:
-        batches = conn.execute(
-            """
-            SELECT batch_id, batch_label, crop_id, origin_label, origin_lat, origin_lon,
-                   harvest_timestamp, initial_weight_kg
-            FROM harvest_batches
-            ORDER BY harvest_timestamp DESC
-            """
-        ).fetchall()
+        actor = resolve_ui_authorization_context(conn, session)
+        batches = [
+            {
+                "batch_id": row["batch_id"],
+                "batch_label": row["batch_label"],
+                "crop_id": row["crop_id"],
+                "origin_label": row["origin_label"],
+                "origin_lat": row["origin_lat"],
+                "origin_lon": row["origin_lon"],
+                "harvest_timestamp": row["harvest_timestamp"],
+                "initial_weight_kg": row["initial_weight_kg"],
+            }
+            for row in list_batches(conn, actor=actor)
+        ]
         markets = conn.execute(
             """
             SELECT market_id, market_name, agmarknet_market_name, district, state,
@@ -80,6 +102,7 @@ if st.button("Fetch origin weather", type="primary", width="stretch"):
             result, warnings = get_weather_for_origin(
                 conn=weather_conn,
                 client=OpenMeteoClient(),
+                actor=resolve_ui_authorization_context(weather_conn, session),
                 latitude=float(batch["origin_lat"]),
                 longitude=float(batch["origin_lon"]),
                 now_utc=datetime.now(timezone.utc),
@@ -129,7 +152,8 @@ if not markets:
         try:
             with ui_db_session(config) as market_conn:
                 configured = verify_and_configure_kolar_market(
-                    market_conn, AgmarknetV2Client()
+                    market_conn, AgmarknetV2Client(),
+                    actor=resolve_ui_authorization_context(market_conn, session),
                 )
             st.success(
                 f"{configured.market_name} verified in the live AGMARKNET catalogue "
@@ -166,6 +190,7 @@ else:
                 ag_client = AgmarknetV2Client()
                 service = MandiPriceService(
                     price_conn,
+                    actor=resolve_ui_authorization_context(price_conn, session),
                     agmarknet_v2_client=ag_client,
                     fresh_ttl_hours=config.price_fresh_ttl_days * 24,
                     stale_ttl_hours=config.price_stale_ttl_days * 24,
@@ -209,6 +234,7 @@ else:
                 ag_client = AgmarknetV2Client()
                 service = MandiPriceService(
                     all_conn,
+                    actor=resolve_ui_authorization_context(all_conn, session),
                     agmarknet_v2_client=ag_client,
                     fresh_ttl_hours=config.price_fresh_ttl_days * 24,
                     stale_ttl_hours=config.price_stale_ttl_days * 24,
@@ -346,6 +372,7 @@ with st.expander("Verify & add another AGMARKNET market"):
                 res = verify_and_register_market(
                     add_conn,
                     AgmarknetV2Client(),
+                    actor=resolve_ui_authorization_context(add_conn, session),
                     market_id=m_id,
                     market_name=m_name,
                     state_name=m_state,

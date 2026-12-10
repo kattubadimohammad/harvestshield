@@ -78,3 +78,208 @@ def test_config_database_url_masking_and_backend_selection(monkeypatch: pytest.M
     assert summary["database_url_configured"] is True
     assert "super-secret-pw" not in str(summary)
     assert "pooler.supabase.com" not in str(summary)
+
+
+def test_production_env_requires_non_empty_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    from harvestshield.config import ProductionConfigError
+
+    monkeypatch.setenv("HARVESTSHIELD_ENV", "production")
+    monkeypatch.delenv("HARVESTSHIELD_DATABASE_URL", raising=False)
+    with pytest.raises(ProductionConfigError, match="HARVESTSHIELD_DATABASE_URL is required"):
+        AppConfig.from_env()
+
+    monkeypatch.setenv("HARVESTSHIELD_DATABASE_URL", "   ")
+    with pytest.raises(ProductionConfigError, match="HARVESTSHIELD_DATABASE_URL is required"):
+        AppConfig.from_env()
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "sqlite:///local.db",
+        "https://example.com/postgres",
+        "not-a-connection-uri",
+        "postgresql:///missing-host",
+    ],
+)
+def test_production_env_rejects_malformed_database_url_without_leaking(
+    monkeypatch: pytest.MonkeyPatch, bad_url: str
+) -> None:
+    from harvestshield.config import ProductionConfigError
+
+    monkeypatch.setenv("HARVESTSHIELD_ENV", "production")
+    monkeypatch.setenv("HARVESTSHIELD_DATABASE_URL", bad_url)
+    with pytest.raises(ProductionConfigError) as exc_info:
+        AppConfig.from_env()
+
+    msg = str(exc_info.value)
+    assert bad_url not in msg
+    assert "missing-host" not in msg
+    assert "example.com" not in msg
+
+
+def test_ui_config_production_from_os_env_and_precedence_over_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from harvestshield.ui import db_session
+
+    os_url = "postgresql://postgres.os:os-secret-pw@os-host.supabase.com:5432/postgres?sslmode=require"
+    secret_url = "postgresql://postgres.sec:sec-secret-pw@sec-host.supabase.com:5432/postgres"
+
+    monkeypatch.setenv("HARVESTSHIELD_ENV", "production")
+    monkeypatch.setenv("HARVESTSHIELD_DATABASE_URL", os_url)
+    monkeypatch.setattr(
+        db_session.st,
+        "secrets",
+        {
+            "HARVESTSHIELD_ENV": "development",
+            "HARVESTSHIELD_DATABASE_URL": secret_url,
+        },
+    )
+
+    cfg = db_session.load_ui_config()
+    assert cfg.env == "production"
+    assert cfg.database_backend == "postgresql"
+    assert cfg.database_url == os_url
+    assert "os-secret-pw" not in repr(cfg)
+    assert "os-secret-pw" not in str(cfg.to_safe_summary())
+    assert "os-host.supabase.com" not in str(cfg.to_safe_summary())
+
+
+def test_ui_config_production_reads_streamlit_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    from harvestshield.ui import db_session
+
+    secret_url = "postgresql://postgres.sec:sec-secret-pw@sec-host.supabase.com:5432/postgres?sslmode=require"
+    monkeypatch.delenv("HARVESTSHIELD_ENV", raising=False)
+    monkeypatch.delenv("HARVESTSHIELD_DATABASE_URL", raising=False)
+    monkeypatch.setattr(
+        db_session.st,
+        "secrets",
+        {
+            "HARVESTSHIELD_ENV": "production",
+            "HARVESTSHIELD_DATABASE_URL": secret_url,
+        },
+    )
+
+    cfg = db_session.load_ui_config()
+    assert cfg.env == "production"
+    assert cfg.database_backend == "postgresql"
+    assert cfg.database_url == secret_url
+    assert "sec-secret-pw" not in repr(cfg)
+    assert "sec-secret-pw" not in str(cfg.to_safe_summary())
+    assert "sec-host.supabase.com" not in str(cfg.to_safe_summary())
+
+
+def test_ui_config_production_fails_closed_when_secrets_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from harvestshield.config import ProductionConfigError
+    from harvestshield.ui import db_session
+
+    class _BrokenSecrets:
+        def get(self, key: str, default: object = None) -> object:
+            raise RuntimeError("postgresql://leaked:secret-pw@secret-host/db")
+
+    monkeypatch.setenv("HARVESTSHIELD_ENV", "production")
+    monkeypatch.delenv("HARVESTSHIELD_DATABASE_URL", raising=False)
+    monkeypatch.setattr(db_session.st, "secrets", _BrokenSecrets())
+
+    with pytest.raises(ProductionConfigError) as exc_info:
+        db_session.load_ui_config()
+
+    msg = str(exc_info.value)
+    assert "RuntimeError" in msg
+    assert "secret-pw" not in msg
+    assert "secret-host" not in msg
+    assert exc_info.value.__cause__ is None
+
+
+@pytest.mark.parametrize("env_name", ["", "development", "demo", "test"])
+def test_non_production_environments_retain_sqlite_fallback(
+    monkeypatch: pytest.MonkeyPatch, env_name: str
+) -> None:
+    from harvestshield.ui import db_session
+
+    class _MissingSecrets:
+        def get(self, key: str, default: object = None) -> object:
+            raise FileNotFoundError("No secrets file")
+
+    if env_name:
+        monkeypatch.setenv("HARVESTSHIELD_ENV", env_name)
+    else:
+        monkeypatch.delenv("HARVESTSHIELD_ENV", raising=False)
+    monkeypatch.delenv("HARVESTSHIELD_DATABASE_URL", raising=False)
+    monkeypatch.setattr(db_session.st, "secrets", _MissingSecrets())
+
+    cfg = db_session.load_ui_config()
+    assert cfg.database_backend == "sqlite"
+    assert cfg.database_url is None
+
+
+@pytest.mark.parametrize(
+    ("signal_var", "signal_val"),
+    [
+        ("HARVESTSHIELD_PRODUCTION", "true"),
+        ("HARVESTSHIELD_REQUIRE_POSTGRES", "1"),
+        ("STREAMLIT_SHARING_MODE", "streamlit"),
+    ],
+)
+def test_independent_os_production_signal_fails_closed_when_secrets_unreadable(
+    monkeypatch: pytest.MonkeyPatch, signal_var: str, signal_val: str
+) -> None:
+    from harvestshield.config import ProductionConfigError
+    from harvestshield.ui import db_session
+
+    class _BrokenSecrets:
+        def get(self, key: str, default: object = None) -> object:
+            raise RuntimeError("postgresql://leaked:secret-pw@secret-host/db")
+
+    monkeypatch.delenv("HARVESTSHIELD_ENV", raising=False)
+    monkeypatch.delenv("HARVESTSHIELD_DATABASE_URL", raising=False)
+    monkeypatch.setenv(signal_var, signal_val)
+    monkeypatch.setattr(db_session.st, "secrets", _BrokenSecrets())
+
+    with pytest.raises(ProductionConfigError) as exc_info:
+        db_session.load_ui_config()
+
+    msg = str(exc_info.value)
+    assert "RuntimeError" in msg
+    assert "secret-pw" not in msg
+    assert "secret-host" not in msg
+    assert exc_info.value.__cause__ is None
+
+
+def test_unreadable_secrets_without_production_signal_preserves_sqlite_dev(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from harvestshield.ui import db_session
+
+    class _BrokenSecrets:
+        def get(self, key: str, default: object = None) -> object:
+            raise RuntimeError("No secrets backend in local dev")
+
+    monkeypatch.delenv("HARVESTSHIELD_ENV", raising=False)
+    monkeypatch.delenv("HARVESTSHIELD_PRODUCTION", raising=False)
+    monkeypatch.delenv("HARVESTSHIELD_REQUIRE_POSTGRES", raising=False)
+    monkeypatch.delenv("STREAMLIT_SHARING_MODE", raising=False)
+    monkeypatch.delenv("HARVESTSHIELD_DATABASE_URL", raising=False)
+    monkeypatch.setattr(db_session.st, "secrets", _BrokenSecrets())
+
+    cfg = db_session.load_ui_config()
+    assert cfg.env == "development"
+    assert cfg.database_backend == "sqlite"
+    assert cfg.database_url is None
+
+
+def test_conflicting_non_production_env_cannot_downgrade_production_signal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from harvestshield.config import ProductionConfigError
+    from harvestshield.ui import db_session
+
+    monkeypatch.setenv("HARVESTSHIELD_PRODUCTION", "true")
+    monkeypatch.setenv("HARVESTSHIELD_ENV", "development")
+    monkeypatch.delenv("HARVESTSHIELD_DATABASE_URL", raising=False)
+
+    with pytest.raises(ProductionConfigError, match="cannot downgrade"):
+        db_session.load_ui_config()

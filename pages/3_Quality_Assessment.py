@@ -15,17 +15,24 @@ from harvestshield.integrations.vision.exceptions import (
 )
 from harvestshield.integrations.vision.gemini_client import GeminiVisionClient, VisionConfig
 from harvestshield.integrations.vision.image_intake import validate_and_sanitize_image
-from harvestshield.integrations.vision.q_eff_mapper import propose_uncalibrated_q_eff
+from harvestshield.ui.auth_gate import (
+    require_active_organization_context,
+    require_authenticated_session,
+    resolve_ui_authorization_context,
+)
 from harvestshield.ui.db_session import load_ui_config, ui_db_session
 from harvestshield.ui.explainability import build_explainable_quality_card
 from harvestshield.ui.quality_card_view import render_explainable_quality_card
 from harvestshield.ui.workflow_stepper import render_workflow_stepper
 from harvestshield.ui.vision import (
+    assess_and_persist_vision_for_batch,
     list_batches_pending_vision,
-    persist_vision_assessment_for_batch,
 )
 
 st.title("Quality Assessment")
+config = load_ui_config()
+session = require_authenticated_session(config)
+require_active_organization_context(session, config)
 render_workflow_stepper("quality")
 st.write("Upload a produce image and assess visible surface characteristics for a registered batch.")
 
@@ -35,7 +42,6 @@ st.warning(
     "Human review is required before quality can inform dispatch."
 )
 
-config = load_ui_config()
 api_key = config.gemini_api_key
 if not api_key:
     try:
@@ -46,7 +52,8 @@ if not api_key:
 try:
     with ui_db_session(config) as conn:
         CropRegistry.seed_defaults(conn)
-        batches = list_batches_pending_vision(conn)
+        actor = resolve_ui_authorization_context(conn, session)
+        batches = list_batches_pending_vision(conn, actor=actor)
 except Exception:
     st.error("The batch registry is temporarily unavailable. Please try again.")
     batches = []
@@ -115,19 +122,15 @@ if st.button("Assess visible quality", type="primary", disabled=uploaded is None
                 ),
             )
         )
-        assessment = client.assess_produce_image(
-            image_intake=image_result,
-            selected_profile=crop_entry.profile,
-            batch_id=str(selected_batch["batch_id"]),
-        )
-        proposal = propose_uncalibrated_q_eff(assessment)
-
         with ui_db_session(config) as save_conn:
-            persist_vision_assessment_for_batch(
+            actor = resolve_ui_authorization_context(save_conn, session)
+            assessment, proposal = assess_and_persist_vision_for_batch(
                 save_conn,
+                actor=actor,
                 batch_id=str(selected_batch["batch_id"]),
-                assessment=assessment,
-                proposal=proposal,
+                image_intake=image_result,
+                selected_profile=crop_entry.profile,
+                client=client,
             )
 
         st.success("Image assessment saved. Human review is pending.")
@@ -165,6 +168,8 @@ if st.button("Assess visible quality", type="primary", disabled=uploaded is None
             "model availability and request limits."
         )
         st.caption(str(exc))
+    except PermissionError as exc:
+        st.error(str(exc))
     except (ValueError, VisionError) as exc:
         st.error(f"Assessment could not be completed: {exc}")
     except Exception:

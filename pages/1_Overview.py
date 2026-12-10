@@ -6,7 +6,15 @@ import os
 
 import streamlit as st
 
+from harvestshield.authz import Permission, require_permission
 from harvestshield.domain.crop_registry import CropRegistry
+from harvestshield.db.connection import execute_backend_sql
+from harvestshield.ui.batches import list_batches
+from harvestshield.ui.auth_gate import (
+    require_active_organization_context,
+    require_authenticated_session,
+    resolve_ui_authorization_context,
+)
 from harvestshield.ui.db_session import (
     format_backend_label,
     load_ui_config,
@@ -14,6 +22,12 @@ from harvestshield.ui.db_session import (
 )
 
 st.title("Overview")
+config = load_ui_config()
+session = require_authenticated_session(config)
+require_active_organization_context(session, config)
+with ui_db_session(config) as auth_conn:
+    actor = resolve_ui_authorization_context(auth_conn, session)
+    require_permission(actor, Permission.OVERVIEW_REPORTS_READ, conn=auth_conn)
 st.write(
     "**HarvestShield** is an AI- and weather-aware post-harvest dispatch decision-support "
     "system built to help farmers and aggregators reduce perishable spoilage and choose "
@@ -46,7 +60,6 @@ with col_b:
         "chilling/freezing thresholds, humidity, and ethylene compatibility before recommending cold storage."
     )
 
-config = load_ui_config()
 stats = {
     "batches": 0,
     "approved": 0,
@@ -56,19 +69,35 @@ stats = {
 try:
     with ui_db_session(config) as conn:
         CropRegistry.seed_defaults(conn)
-        stats["batches"] = int(conn.execute("SELECT COUNT(*) AS cnt FROM harvest_batches").fetchone()["cnt"])
-        stats["approved"] = int(
-            conn.execute(
-                "SELECT COUNT(*) AS cnt FROM harvest_batches "
-                "WHERE human_review_status IN ('accepted_unmodified', 'manually_overridden')"
-            ).fetchone()["cnt"]
+        scoped_actor = resolve_ui_authorization_context(conn, session)
+        scoped_batches = list_batches(conn, actor=scoped_actor)
+        stats["batches"] = len(scoped_batches)
+        stats["approved"] = sum(
+            1
+            for batch in scoped_batches
+            if batch["human_review_status"] in {
+                "accepted_unmodified",
+                "manually_overridden",
+            }
         )
         stats["markets"] = int(
             conn.execute("SELECT COUNT(*) AS cnt FROM market_locations WHERE is_verified = 1").fetchone()["cnt"]
         )
-        stats["runs"] = int(
-            conn.execute("SELECT COUNT(DISTINCT run_id) AS cnt FROM dispatch_recommendations").fetchone()["cnt"]
-        )
+        runs_row = execute_backend_sql(
+            conn,
+            sqlite_sql="""
+            SELECT COUNT(DISTINCT run_id) AS cnt
+            FROM dispatch_recommendations
+            WHERE organization_id = ?
+            """,
+            postgres_sql="""
+            SELECT COUNT(DISTINCT run_id) AS cnt
+            FROM dispatch_recommendations
+            WHERE organization_id = %s
+            """,
+            params=(scoped_actor.organization_id,),
+        ).fetchone()
+        stats["runs"] = int(runs_row["cnt"])
 except Exception:
     pass
 

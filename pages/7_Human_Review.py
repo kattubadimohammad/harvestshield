@@ -13,51 +13,73 @@ from harvestshield.ui.quality_card_view import (
     render_explainable_quality_card,
     render_human_review_diff,
 )
-from harvestshield.ui.reviewer_auth import verify_reviewer_credentials
+from harvestshield.ui.auth_gate import (
+    require_active_organization_context,
+    require_authenticated_session,
+    resolve_ui_authorization_context,
+)
 from harvestshield.ui.workflow_stepper import render_workflow_stepper
 
 import streamlit as st
 
+from harvestshield.authz import Permission, require_permission
 from harvestshield.integrations.vision.models import HumanQualityReview
 from harvestshield.integrations.vision.repository import (
     apply_human_vision_review,
     get_batch_vision_audit,
 )
 from harvestshield.ui.db_session import load_ui_config, ui_db_session
+from harvestshield.db.connection import execute_backend_sql
 
 st.title("Human Review & Approval")
+config = load_ui_config()
+session = require_authenticated_session(config)
+require_active_organization_context(session, config)
+try:
+    with ui_db_session(config) as auth_conn:
+        actor = resolve_ui_authorization_context(auth_conn, session)
+        require_permission(actor, Permission.HUMAN_REVIEW_DECIDE, conn=auth_conn)
+except PermissionError as exc:
+    st.error(str(exc))
+    st.stop()
 render_workflow_stepper("review")
 st.write("Review the saved AI observations before the quality factor can influence dispatch planning.")
 st.warning(
-    "Reviewer ID and passphrase must match a locally configured reviewer credential. "
+    "Authenticated reviewer identity is recorded automatically from your active session. "
     "Accept unmodified is available only when crop match and assessment safeguards pass. "
-    "Manual override requires a documented reason. Rejected batches remain blocked from dispatch."
+    "Manual override requires a documented reason. Operators cannot review their own registered "
+    "or AI-assessed batches. Rejected batches remain blocked from dispatch."
 )
+st.info(f"Authenticated reviewer: **{session.display_name}** (`@{session.username}`)")
 
-try:
-    reviewer_credentials = dict(st.secrets.get("reviewers", {}))
-except Exception:
-    reviewer_credentials = {}
-
-if not reviewer_credentials:
-    st.error(
-        "Reviewer authentication is not configured. Add reviewer credential hashes to "
-        "your local .streamlit/secrets.toml file before submitting a review."
-    )
-
-config = load_ui_config()
 try:
     with ui_db_session(config) as conn:
-        rows = conn.execute(
-            """
+        actor = resolve_ui_authorization_context(conn, session)
+        rows = execute_backend_sql(
+            conn,
+            sqlite_sql="""
             SELECT batch_id, batch_label, crop_id, harvest_timestamp,
                    initial_weight_kg, origin_label, ai_assessment_id,
                    ai_quality_factor, ai_confidence, ai_defect_severity,
-                   effective_quality_factor, human_review_status
+                   effective_quality_factor, human_review_status,
+                   created_by_user_id, ai_assessed_by_user_id
             FROM harvest_batches
-            WHERE ai_assessment_id IS NOT NULL AND human_review_status = 'pending_review'
+            WHERE organization_id = ?
+              AND ai_assessment_id IS NOT NULL AND human_review_status = 'pending_review'
             ORDER BY ai_assessed_at DESC, batch_label ASC
-            """
+            """,
+            postgres_sql="""
+            SELECT batch_id, batch_label, crop_id, harvest_timestamp,
+                   initial_weight_kg, origin_label, ai_assessment_id,
+                   ai_quality_factor, ai_confidence, ai_defect_severity,
+                   effective_quality_factor, human_review_status,
+                   created_by_user_id, ai_assessed_by_user_id
+            FROM harvest_batches
+            WHERE organization_id = %s
+              AND ai_assessment_id IS NOT NULL AND human_review_status = 'pending_review'
+            ORDER BY ai_assessed_at DESC, batch_label ASC
+            """,
+            params=(actor.organization_id,),
         ).fetchall()
         batches = [dict(row) for row in rows]
 except Exception:
@@ -83,7 +105,12 @@ st.caption(
 )
 
 with ui_db_session(config) as review_conn:
-    audit = get_batch_vision_audit(review_conn, str(batch["batch_id"]))
+    audit_actor = resolve_ui_authorization_context(review_conn, session)
+    audit = get_batch_vision_audit(
+        review_conn,
+        str(batch["batch_id"]),
+        actor=audit_actor,
+    )
 
 payload = audit.get("ai_assessment_payload", {})
 assessment = payload.get("assessment", {}) if isinstance(payload, dict) else {}
@@ -107,13 +134,15 @@ choices = ["Manual override", "Reject assessment"]
 if can_accept:
     choices.insert(0, "Accept AI proposal unchanged")
 
-reviewer = st.text_input("Reviewer ID", placeholder="Enter your configured reviewer ID")
-reviewer_passphrase = st.text_input("Reviewer passphrase", type="password")
-if st.button("Verify reviewer credentials"):
-    if verify_reviewer_credentials(reviewer, reviewer_passphrase, reviewer_credentials):
-        st.success("Reviewer credentials verified. No review decision has been saved.")
-    else:
-        st.error("Reviewer credentials are invalid or reviewer access is not configured.")
+is_self_review = (
+    batch.get("created_by_user_id") == session.user_id
+    or batch.get("ai_assessed_by_user_id") == session.user_id
+)
+if is_self_review:
+    st.error(
+        "Separation of duties: you registered or assessed this batch, so another "
+        "authenticated reviewer must complete human review."
+    )
 
 decision_label = st.selectbox("Review decision", choices, key="human_review_decision")
 
@@ -143,15 +172,13 @@ with st.form("human_review_form"):
 
 if submitted:
     try:
-        if not verify_reviewer_credentials(reviewer, reviewer_passphrase, reviewer_credentials):
-            raise ValueError("Reviewer credentials are invalid or reviewer access is not configured.")
         decision = {
             "Accept AI proposal unchanged": "accept_unmodified",
             "Manual override": "manual_override",
             "Reject assessment": "reject_mismatch_or_invalid",
         }[decision_label]
         review = HumanQualityReview(
-            reviewer_id=reviewer,
+            reviewer_id=session.username,
             decision=decision,
             effective_quality_factor=float(q_eff),
             defect_severity=defect,
@@ -159,7 +186,13 @@ if submitted:
             reviewed_at=datetime.now(timezone.utc).isoformat(),
         )
         with ui_db_session(config) as save_conn:
-            apply_human_vision_review(save_conn, batch_id=str(batch["batch_id"]), review=review)
+            actor = resolve_ui_authorization_context(save_conn, session)
+            apply_human_vision_review(
+                save_conn,
+                actor=actor,
+                batch_id=str(batch["batch_id"]),
+                review=review,
+            )
         if decision == "reject_mismatch_or_invalid":
             st.error("Assessment rejected. This batch remains ineligible for dispatch.")
         elif decision == "manual_override":
@@ -167,6 +200,8 @@ if submitted:
         else:
             st.success("AI proposal accepted unchanged after human review.")
         st.rerun()
+    except PermissionError as exc:
+        st.error(str(exc))
     except (ValueError, KeyError) as exc:
         st.error(f"Review was not saved: {exc}")
     except Exception:

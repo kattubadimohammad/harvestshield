@@ -6,6 +6,8 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 
+from authz_test_utils import create_test_context
+from harvestshield.authz import DEFAULT_PILOT_ORG_ID, Role
 from harvestshield.domain.crop_registry import CropRegistry
 from harvestshield.domain.threshold_safety import HumanThresholdException
 from harvestshield.engine import (
@@ -94,6 +96,7 @@ def test_cold_hub_five_gates_rejections(seeded_conn: sqlite3.Connection) -> None
 def test_optimization_run_persists_full_audit_snapshot_to_sqlite(
     seeded_conn: sqlite3.Connection,
 ) -> None:
+    actor = create_test_context(seeded_conn, username="dispatch_operator", role=Role.OPERATOR)
     entry = CropRegistry.get_active_entry(seeded_conn, "onion_cured_dry")
     seeded_conn.execute(
         """
@@ -125,13 +128,14 @@ def test_optimization_run_persists_full_audit_snapshot_to_sqlite(
     seeded_conn.execute(
         """
         INSERT INTO harvest_batches (
-            batch_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
+            batch_id, organization_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
             origin_label, origin_lat, origin_lon, effective_quality_factor
         ) VALUES (
-            'batch_audit_1', 'onion_cured_dry', 'Audit Lot', '2026-11-28T06:00:00Z', 1000.0,
+            'batch_audit_1', ?, 'onion_cured_dry', 'Audit Lot', '2026-11-28T06:00:00Z', 1000.0,
             'Baramati', 18.15, 74.58, 0.90
         )
-        """
+        """,
+        (DEFAULT_PILOT_ORG_ID,),
     )
 
     batch = BatchInput(
@@ -186,6 +190,8 @@ def test_optimization_run_persists_full_audit_snapshot_to_sqlite(
     )
 
     run_res = run_dispatch_optimization(
+        actor=actor,
+        conn=seeded_conn,
         batch=batch,
         profile=entry.profile,
         params=entry.parameters,
@@ -215,8 +221,15 @@ def test_optimization_run_persists_full_audit_snapshot_to_sqlite(
         run_id="run_audit_001",
     )
 
-    inserted_ids = save_recommendation_run(seeded_conn, run_res)
+    inserted_ids = save_recommendation_run(seeded_conn, run_res, actor=actor)
     assert len(inserted_ids) == 3
+    assert {
+        row["organization_id"]
+        for row in seeded_conn.execute(
+            "SELECT organization_id FROM dispatch_recommendations WHERE run_id = ?",
+            ("run_audit_001",),
+        ).fetchall()
+    } == {actor.organization_id}
 
     rows = seeded_conn.execute(
         """
@@ -249,6 +262,7 @@ def test_optimization_run_persists_full_audit_snapshot_to_sqlite(
 
 
 def test_human_authorized_exception_persists_to_sqlite(seeded_conn: sqlite3.Connection) -> None:
+    actor = create_test_context(seeded_conn, username="dispatch_operator", role=Role.OPERATOR)
     tomato = CropRegistry.get_active_entry(seeded_conn, "tomato_firm_ripe")
     seeded_conn.execute(
         """
@@ -278,13 +292,14 @@ def test_human_authorized_exception_persists_to_sqlite(seeded_conn: sqlite3.Conn
     seeded_conn.execute(
         """
         INSERT INTO harvest_batches (
-            batch_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
+            batch_id, organization_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
             origin_label, origin_lat, origin_lon, effective_quality_factor
         ) VALUES (
-            'batch_exc_1', 'tomato_firm_ripe', 'Tomato Lot', '2026-11-28T05:00:00Z', 1000.0,
+            'batch_exc_1', ?, 'tomato_firm_ripe', 'Tomato Lot', '2026-11-28T05:00:00Z', 1000.0,
             'Baramati', 18.15, 74.58, 0.90
         )
-        """
+        """,
+        (DEFAULT_PILOT_ORG_ID,),
     )
 
     exc = HumanThresholdException(
@@ -294,6 +309,8 @@ def test_human_authorized_exception_persists_to_sqlite(seeded_conn: sqlite3.Conn
         authorized_at="2026-11-28T05:30:00Z",
     )
     run_res = run_dispatch_optimization(
+        actor=actor,
+        conn=seeded_conn,
         batch=BatchInput(
             batch_id="batch_exc_1",
             crop_id="tomato_firm_ripe",
@@ -345,7 +362,7 @@ def test_human_authorized_exception_persists_to_sqlite(seeded_conn: sqlite3.Conn
         evaluation_time=EVAL_NOW,
         run_id="run_exc_001",
     )
-    save_recommendation_run(seeded_conn, run_res)
+    save_recommendation_run(seeded_conn, run_res, actor=actor)
 
     row = seeded_conn.execute(
         """

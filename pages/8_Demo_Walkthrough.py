@@ -20,8 +20,8 @@ from harvestshield.engine import (
     MarketQuoteInput,
     PriceAdjustmentConfig,
     WeatherSegment,
-    run_dispatch_optimization,
 )
+from harvestshield.engine.optimizer import _run_dispatch_optimization
 
 st.title("HarvestShield Interactive Demo Walkthrough")
 st.caption(
@@ -203,7 +203,7 @@ demo_costs = CostConfigInput(
     transport_base_inr=500.0,
     transport_rate_per_km=18.0,
 )
-demo_result = run_dispatch_optimization(
+demo_result = _run_dispatch_optimization(
     batch=demo_batch,
     profile=profile,
     params=params,

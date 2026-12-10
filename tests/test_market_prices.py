@@ -27,6 +27,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
+from authz_test_utils import create_test_context
+from harvestshield.authz import Role
 from harvestshield.db.schema import initialize_database
 from harvestshield.integrations.market_prices.data_gov_client import (
     DataGovClientConfig,
@@ -162,6 +164,13 @@ def _seed_market_and_crop(conn: sqlite3.Connection) -> None:
         """
     )
     conn.commit()
+
+
+def _authorized_repository(conn: sqlite3.Connection, **kwargs) -> MandiPriceRepository:
+    actor = create_test_context(
+        conn, username="market_price_test_operator", role=Role.OPERATOR
+    )
+    return MandiPriceRepository(conn, actor=actor, **kwargs)
 
 
 # ===========================================================================
@@ -569,7 +578,7 @@ class TestRepository:
     def test_upsert_inserts_new_record(self) -> None:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
-        repo = MandiPriceRepository(conn)
+        repo = _authorized_repository(conn)
         price = self._make_price()
         rowid = repo.upsert(price)
         assert rowid is not None and rowid > 0
@@ -585,7 +594,7 @@ class TestRepository:
     def test_duplicate_upsert_refreshes_existing_record(self) -> None:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
-        repo = MandiPriceRepository(conn)
+        repo = _authorized_repository(conn)
         price = self._make_price()
         rowid1 = repo.upsert(price)
         updated = NormalizedMandiPrice(
@@ -612,7 +621,7 @@ class TestRepository:
     def test_m5_migration_preserves_legacy_rows_and_is_idempotent(self) -> None:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
-        repo = MandiPriceRepository(conn)
+        repo = _authorized_repository(conn)
         repo.upsert(self._make_price())
         # Simulate the pre-M5 database schema while retaining the existing row.
         for column in (
@@ -642,7 +651,7 @@ class TestRepository:
     def test_upsert_persists_missing_optional_min_and_max_prices(self) -> None:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
-        repo = MandiPriceRepository(conn)
+        repo = _authorized_repository(conn)
         price = NormalizedMandiPrice(
             **{
                 **self._make_price().model_dump(),
@@ -668,7 +677,7 @@ class TestRepository:
     def test_different_grades_stored_separately(self) -> None:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
-        repo = MandiPriceRepository(conn)
+        repo = _authorized_repository(conn)
         repo.upsert(self._make_price(grade="FAQ"))
         repo.upsert(self._make_price(grade="A"))
         rows = conn.execute("SELECT COUNT(*) as n FROM mandi_prices").fetchone()
@@ -677,7 +686,7 @@ class TestRepository:
     def test_get_latest_price_returns_most_recent(self) -> None:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
-        repo = MandiPriceRepository(conn)
+        repo = _authorized_repository(conn)
 
         older = self._make_price(
             modal_quintal=800.0,
@@ -706,7 +715,7 @@ class TestRepository:
     def test_get_latest_price_returns_none_when_absent(self) -> None:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
-        repo = MandiPriceRepository(conn)
+        repo = _authorized_repository(conn)
         result = repo.get_latest_price(market_id="mkt_pune", crop_id="tomato_firm_ripe")
         assert result is None
 
@@ -739,7 +748,7 @@ class TestRepository:
 
     def test_upsert_without_market_id_or_crop_id_returns_none(self) -> None:
         conn = _fresh_conn()
-        repo = MandiPriceRepository(conn)
+        repo = _authorized_repository(conn)
         price = NormalizedMandiPrice(
             state="Maharashtra",
             district="Pune",
@@ -804,7 +813,7 @@ class TestService:
     def test_get_price_returns_fresh_price(self) -> None:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
-        repo = MandiPriceRepository(conn, fresh_ttl_hours=48.0, stale_ttl_hours=168.0)
+        repo = _authorized_repository(conn, fresh_ttl_hours=48.0, stale_ttl_hours=168.0)
         repo.upsert(self._make_price())
 
         svc = MandiPriceService(conn, repository=repo)
@@ -821,7 +830,7 @@ class TestService:
         """Missing price must raise MarketPriceUnavailableError — never fabricating."""
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
-        repo = MandiPriceRepository(conn)
+        repo = _authorized_repository(conn)
         svc = MandiPriceService(conn, repository=repo)
 
         with pytest.raises(MarketPriceUnavailableError) as exc_info:
@@ -839,7 +848,7 @@ class TestService:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
         # Very small stale_ttl so our recent fetch is immediately stale
-        repo = MandiPriceRepository(conn, fresh_ttl_hours=0.001, stale_ttl_hours=0.002)
+        repo = _authorized_repository(conn, fresh_ttl_hours=0.001, stale_ttl_hours=0.002)
 
         stale_price = self._make_price(
             fetch_timestamp_utc=self._NOW - timedelta(hours=1)
@@ -861,7 +870,7 @@ class TestService:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
         conn.execute("UPDATE market_locations SET is_verified=1 WHERE market_id='mkt_pune'")
-        repo = MandiPriceRepository(conn)
+        repo = _authorized_repository(conn)
         repo.upsert(self._make_price())
         svc = MandiPriceService(conn, repository=repo)
         quote = svc.get_market_quote_input_for_optimizer(
@@ -877,7 +886,7 @@ class TestService:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
         conn.execute("UPDATE market_locations SET is_verified=1 WHERE market_id='mkt_pune'")
-        repo = MandiPriceRepository(conn)
+        repo = _authorized_repository(conn)
         first = self._make_price()
         second = NormalizedMandiPrice(
             **{**first.model_dump(), "variety": "Hybrid"}
@@ -900,7 +909,7 @@ class TestService:
     def test_optimizer_adapter_rejects_unverified_market(self) -> None:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
-        repo = MandiPriceRepository(conn)
+        repo = _authorized_repository(conn)
         repo.upsert(self._make_price())
         svc = MandiPriceService(conn, repository=repo)
         with pytest.raises(MarketPriceUnavailableError, match="not verified"):
@@ -911,14 +920,16 @@ class TestService:
     def test_fetch_and_store_requires_client(self) -> None:
         """fetch_and_store_prices raises RuntimeError when no client configured."""
         conn = _fresh_conn()
-        svc = MandiPriceService(conn)  # no client
+        actor = create_test_context(conn, username="market_operator", role=Role.OPERATOR)
+        svc = MandiPriceService(conn, actor=actor)  # no client
         with pytest.raises(RuntimeError, match="no DataGovMandiClient"):
             svc.fetch_and_store_prices(crop_id="tomato_firm_ripe")
 
     def test_fetch_and_store_requires_market_id(self) -> None:
         conn = _fresh_conn()
+        actor = create_test_context(conn, username="market_operator", role=Role.OPERATOR)
         session = MagicMock()
-        svc = MandiPriceService(conn, client=_make_client(session=session))
+        svc = MandiPriceService(conn, client=_make_client(session=session), actor=actor)
 
         with pytest.raises(MarketPriceUnavailableError, match="verified market_id is required"):
             svc.fetch_and_store_prices(crop_id="tomato_firm_ripe")
@@ -930,6 +941,7 @@ class TestService:
         """fetch_and_store_prices normalises and persists fetched records."""
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
+        actor = create_test_context(conn, username="market_operator", role=Role.OPERATOR)
         conn.execute("UPDATE market_locations SET is_verified=1 WHERE market_id='mkt_pune'")
 
         session = MagicMock()
@@ -937,8 +949,8 @@ class TestService:
             "records": [_make_api_record()]
         })
         client = _make_client(session=session)
-        repo = MandiPriceRepository(conn)
-        svc = MandiPriceService(conn, client=client, repository=repo)
+        repo = _authorized_repository(conn)
+        svc = MandiPriceService(conn, client=client, repository=repo, actor=actor)
 
         stored = svc.fetch_and_store_prices(
             crop_id="tomato_firm_ripe",
@@ -952,11 +964,12 @@ class TestService:
     def test_fetch_and_store_derives_filters_from_verified_market(self) -> None:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
+        actor = create_test_context(conn, username="market_operator", role=Role.OPERATOR)
         conn.execute("UPDATE market_locations SET is_verified=1 WHERE market_id='mkt_pune'")
         session = MagicMock()
         session.get.return_value = _mock_response(200, {"records": [_make_api_record()]})
         client = _make_client(session=session)
-        svc = MandiPriceService(conn, client=client)
+        svc = MandiPriceService(conn, client=client, actor=actor)
 
         stored = svc.fetch_and_store_prices(
             crop_id="tomato_firm_ripe", market_id="mkt_pune",
@@ -972,12 +985,13 @@ class TestService:
     def test_fetch_and_store_skips_unrequested_commodity(self) -> None:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
+        actor = create_test_context(conn, username="market_operator", role=Role.OPERATOR)
         conn.execute("UPDATE market_locations SET is_verified=1 WHERE market_id='mkt_pune'")
         session = MagicMock()
         session.get.return_value = _mock_response(200, {
             "records": [_make_api_record(commodity="Wheat")]
         })
-        svc = MandiPriceService(conn, client=_make_client(session=session))
+        svc = MandiPriceService(conn, client=_make_client(session=session), actor=actor)
 
         stored = svc.fetch_and_store_prices(
             crop_id="tomato_firm_ripe", market_id="mkt_pune",
@@ -990,6 +1004,7 @@ class TestService:
     def test_fetch_and_store_skips_records_outside_verified_market(self) -> None:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
+        actor = create_test_context(conn, username="market_operator", role=Role.OPERATOR)
         conn.execute("UPDATE market_locations SET is_verified=1 WHERE market_id='mkt_pune'")
         session = MagicMock()
         session.get.return_value = _mock_response(200, {
@@ -998,7 +1013,7 @@ class TestService:
                 _make_api_record(market="Mumbai", district="Mumbai", state="Maharashtra"),
             ]
         })
-        svc = MandiPriceService(conn, client=_make_client(session=session))
+        svc = MandiPriceService(conn, client=_make_client(session=session), actor=actor)
 
         stored = svc.fetch_and_store_prices(
             crop_id="tomato_firm_ripe", market_id="mkt_pune",
@@ -1013,8 +1028,9 @@ class TestService:
     def test_fetch_and_store_rejects_unverified_market(self) -> None:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
+        actor = create_test_context(conn, username="market_operator", role=Role.OPERATOR)
         session = MagicMock()
-        svc = MandiPriceService(conn, client=_make_client(session=session))
+        svc = MandiPriceService(conn, client=_make_client(session=session), actor=actor)
 
         with pytest.raises(MarketPriceUnavailableError, match="not verified"):
             svc.fetch_and_store_prices(
@@ -1025,9 +1041,10 @@ class TestService:
     def test_fetch_and_store_rejects_conflicting_market_filter(self) -> None:
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
+        actor = create_test_context(conn, username="market_operator", role=Role.OPERATOR)
         conn.execute("UPDATE market_locations SET is_verified=1 WHERE market_id='mkt_pune'")
         session = MagicMock()
-        svc = MandiPriceService(conn, client=_make_client(session=session))
+        svc = MandiPriceService(conn, client=_make_client(session=session), actor=actor)
 
         with pytest.raises(MarketPriceUnavailableError, match="does not match"):
             svc.fetch_and_store_prices(
@@ -1039,8 +1056,9 @@ class TestService:
     def test_fetch_and_store_unrecognised_crop_returns_empty(self) -> None:
         """fetch_and_store_prices returns [] for crop_ids with no commodity mapping."""
         conn = _fresh_conn()
+        actor = create_test_context(conn, username="market_operator", role=Role.OPERATOR)
         client = _make_client()
-        svc = MandiPriceService(conn, client=client)
+        svc = MandiPriceService(conn, client=client, actor=actor)
         result = svc.fetch_and_store_prices(crop_id="unknown_crop_xyz")
         assert result == []
 
@@ -1084,7 +1102,7 @@ class TestSchemaRegression:
 
         conn = _fresh_conn()
         _seed_market_and_crop(conn)
-        repo = MandiPriceRepository(conn)
+        repo = _authorized_repository(conn)
         original_id = repo.upsert(TestRepository()._make_price())
         assert original_id is not None
 

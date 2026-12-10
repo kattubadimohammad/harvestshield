@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 from harvestshield import ENGINE_VERSION
+from harvestshield.authz.models import AuthorizationContext, Permission
+from harvestshield.authz.service import require_permission
 from harvestshield.db.connection import insert_returning_id_any
 from harvestshield.domain.provenance import (
     CropParameterInput,
@@ -346,7 +348,7 @@ def rank_dispatch_options(
     return ranked, tuple(blocked)
 
 
-def run_dispatch_optimization(
+def _run_dispatch_optimization(
     *,
     batch: BatchInput,
     profile: CropProfileInput,
@@ -448,12 +450,57 @@ def run_dispatch_optimization(
     )
 
 
-def save_recommendation_run(conn: Any, run_result: DispatchRunResult) -> list[int]:
+def run_dispatch_optimization(
+    *,
+    actor: AuthorizationContext | None = None,
+    conn: Any = None,
+    batch: BatchInput,
+    profile: CropProfileInput,
+    params: CropParameterInput,
+    crop_param_id: int,
+    candidates: list[DispatchCandidateInput],
+    cost_config: CostConfigInput,
+    price_adj: PriceAdjustmentConfig,
+    evaluation_time: datetime | None = None,
+    q10_low_temp_mode: Q10LowTempMode = "extrapolate_with_warning",
+    q10_high_temp_mode: Q10HighTempMode = "extrapolate_with_warning",
+    freeze_penalty_config: FreezePenaltyConfig | object = _UNSET,
+    run_id: str | None = None,
+) -> DispatchRunResult:
+    """Authorize and run a dispatch comparison."""
+    authorized = require_permission(actor, Permission.DISPATCH_RUN, conn=conn)
+    if authorized.organization_id is None:
+        raise PermissionError("Authorization denied: active organization context is required.")
+    return _run_dispatch_optimization(
+        batch=batch,
+        profile=profile,
+        params=params,
+        crop_param_id=crop_param_id,
+        candidates=candidates,
+        cost_config=cost_config,
+        price_adj=price_adj,
+        evaluation_time=evaluation_time,
+        q10_low_temp_mode=q10_low_temp_mode,
+        q10_high_temp_mode=q10_high_temp_mode,
+        freeze_penalty_config=freeze_penalty_config,
+        run_id=run_id,
+    )
+
+
+def save_recommendation_run(
+    conn: Any,
+    run_result: DispatchRunResult,
+    *,
+    actor: AuthorizationContext | None = None,
+) -> list[int]:
     """Persist all ranked and blocked options for an optimization run to SQLite or PostgreSQL."""
+    authorized = require_permission(actor, Permission.DISPATCH_RUN, conn=conn)
+    if authorized.organization_id is None:
+        raise PermissionError("Authorization denied: active organization context is required.")
     inserted_ids: list[int] = []
     all_options = list(run_result.ranked_feasible_options) + list(run_result.blocked_options)
     insert_cols = """(
-                    run_id, batch_id, crop_param_id, strategy_type, target_market_id,
+                    organization_id, run_id, batch_id, crop_param_id, strategy_type, target_market_id,
                     cold_facility_id, hold_hours, est_transit_hours, transit_time_source,
                     est_road_distance_km, distance_basis,
                     f_mass, cumulative_d, f_cull, arrival_condition_tier,
@@ -471,8 +518,8 @@ def save_recommendation_run(conn: Any, run_result: DispatchRunResult) -> list[in
                     q10_interval_status, q10_low_temp_mode, q10_high_temp_mode,
                     engine_version, input_snapshot_json
                 )"""
-    sqlite_placeholders = ", ".join(["?"] * 48)
-    pg_placeholders = ", ".join(["%s"] * 48)
+    sqlite_placeholders = ", ".join(["?"] * 49)
+    pg_placeholders = ", ".join(["%s"] * 49)
 
     with conn:
         for opt in all_options:
@@ -486,6 +533,7 @@ def save_recommendation_run(conn: Any, run_result: DispatchRunResult) -> list[in
                 sqlite_sql=f"INSERT INTO dispatch_recommendations {insert_cols} VALUES ({sqlite_placeholders})",
                 postgres_sql=f"INSERT INTO dispatch_recommendations {insert_cols} VALUES ({pg_placeholders}) RETURNING rec_id",
                 params=(
+                    authorized.organization_id,
                     run_result.run_id,
                     run_result.batch_id,
                     run_result.crop_param_id,

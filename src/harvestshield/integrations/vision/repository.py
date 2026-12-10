@@ -6,6 +6,12 @@ import json
 import math
 from typing import Any
 
+from harvestshield.authz.models import AuthorizationContext, Permission
+from harvestshield.authz.service import (
+    record_authorization_denial,
+    require_organization_scope,
+    require_permission,
+)
 from harvestshield.db.connection import execute_backend_sql, is_postgres_connection
 from harvestshield.engine.models import BatchInput, DefectSeverity
 from harvestshield.integrations.vision.models import (
@@ -32,6 +38,8 @@ def _map_review_decision_to_status(decision: str) -> HumanReviewStatus:
 def save_batch_with_vision_assessment(
     conn: Any,
     *,
+    actor: AuthorizationContext | None = None,
+    review_actor: AuthorizationContext | None = None,
     batch_id: str,
     batch_label: str,
     harvest_timestamp: str,
@@ -44,14 +52,34 @@ def save_batch_with_vision_assessment(
     human_review: HumanQualityReview | None = None,
 ) -> None:
     """Persist batch intake plus structured AI vision assessment and review audit metadata."""
+    creator = require_permission(actor, Permission.BATCH_REGISTER, conn=conn)
+    assessor = require_permission(actor, Permission.VISION_ASSESS, conn=conn)
+    if creator.organization_id is None:
+        raise PermissionError("Authorization denied: active organization context is required.")
     if human_review is not None:
+        reviewer = require_organization_scope(
+            review_actor,
+            Permission.HUMAN_REVIEW_DECIDE,
+            conn=conn,
+        )
+        if reviewer.organization_id != creator.organization_id:
+            record_authorization_denial(conn, reviewer)
+            raise PermissionError(
+                "Authorization denied: the reviewer must belong to the batch organization."
+            )
+        if reviewer.user_id == assessor.user_id:
+            record_authorization_denial(conn, reviewer)
+            raise PermissionError(
+                "Separation of duties violation: the AI assessment operator cannot review their own assessment."
+            )
         validate_human_review_against_proposal(
             assessment=assessment,
             proposal=proposal,
             human_review=human_review,
         )
         review_status = _map_review_decision_to_status(human_review.decision)
-        reviewer_id = human_review.reviewer_id
+        reviewer_id = reviewer.username
+        reviewer_user_id = reviewer.user_id
         review_notes = human_review.notes
         reviewed_at = human_review.reviewed_at
         override_used = 1 if human_review.decision != "accept_unmodified" else 0
@@ -65,6 +93,7 @@ def save_batch_with_vision_assessment(
     else:
         review_status = "pending_review"
         reviewer_id = None
+        reviewer_user_id = None
         review_notes = None
         reviewed_at = None
         override_used = 0
@@ -82,12 +111,12 @@ def save_batch_with_vision_assessment(
     }
 
     ph = "%s" if is_postgres_connection(conn) else "?"
-    placeholders = ", ".join([ph] * 27)
+    placeholders = ", ".join([ph] * 31)
     with conn:
         conn.execute(
             f"""
             INSERT INTO harvest_batches (
-                batch_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
+                batch_id, organization_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
                 origin_label, origin_lat, origin_lon,
                 image_sha256, image_reference,
                 ai_assessment_id, ai_identified_crop, ai_model_name, ai_model_version,
@@ -95,11 +124,13 @@ def save_batch_with_vision_assessment(
                 ai_quality_factor, ai_confidence,
                 ai_uncertainty_flags_json, ai_assessment_json,
                 human_review_status, human_reviewer_id, human_review_notes,
-                human_reviewed_at, human_override_used, effective_quality_factor
+                human_reviewed_at, human_override_used, effective_quality_factor,
+                created_by_user_id, ai_assessed_by_user_id, human_reviewer_user_id
             ) VALUES ({placeholders})
             """,
             (
                 batch_id,
+                creator.organization_id,
                 assessment.selected_crop_id,
                 batch_label,
                 harvest_timestamp,
@@ -126,6 +157,9 @@ def save_batch_with_vision_assessment(
                 reviewed_at,
                 override_used,
                 effective_q_eff,
+                creator.user_id,
+                assessor.user_id,
+                reviewer_user_id,
             ),
         )
 
@@ -133,26 +167,46 @@ def save_batch_with_vision_assessment(
 def apply_human_vision_review(
     conn: Any,
     *,
+    actor: AuthorizationContext | None = None,
     batch_id: str,
     review: HumanQualityReview,
 ) -> None:
     """Record human review decision on an existing batch while enforcing safety invariants."""
+    authorized = require_organization_scope(
+        actor,
+        Permission.HUMAN_REVIEW_DECIDE,
+        conn=conn,
+    )
     existing = execute_backend_sql(
         conn,
         sqlite_sql="""
-        SELECT ai_quality_factor, ai_defect_severity, ai_assessment_json, human_review_status
+        SELECT ai_quality_factor, ai_defect_severity, ai_assessment_json, human_review_status,
+               created_by_user_id, ai_assessed_by_user_id
         FROM harvest_batches
-        WHERE batch_id = ?
+        WHERE organization_id = ? AND batch_id = ?
         """,
         postgres_sql="""
-        SELECT ai_quality_factor, ai_defect_severity, ai_assessment_json, human_review_status
+        SELECT ai_quality_factor, ai_defect_severity, ai_assessment_json, human_review_status,
+               created_by_user_id, ai_assessed_by_user_id
         FROM harvest_batches
-        WHERE batch_id = %s
+        WHERE organization_id = %s AND batch_id = %s
         """,
-        params=(batch_id,),
+        params=(authorized.organization_id, batch_id),
     ).fetchone()
     if existing is None:
         raise KeyError(f"Batch not found: {batch_id!r}")
+    creator_id = existing["created_by_user_id"]
+    assessor_id = existing["ai_assessed_by_user_id"]
+    if creator_id is not None and str(creator_id) == authorized.user_id:
+        record_authorization_denial(conn, authorized)
+        raise PermissionError(
+            "Separation of duties violation: the batch creator cannot review their own batch."
+        )
+    if assessor_id is not None and str(assessor_id) == authorized.user_id:
+        record_authorization_denial(conn, authorized)
+        raise PermissionError(
+            "Separation of duties violation: the AI assessment operator cannot review their own assessment."
+        )
     if existing["human_review_status"] != "pending_review":
         raise ValueError("This batch has already been reviewed; review decisions are immutable.")
     if not existing["ai_assessment_json"]:
@@ -207,26 +261,32 @@ def apply_human_vision_review(
                 UPDATE harvest_batches
                 SET human_review_status = ?,
                     human_reviewer_id = ?,
+                    human_reviewer_user_id = ?,
                     human_review_notes = ?,
                     human_reviewed_at = ?,
                     human_override_used = ?
-                WHERE batch_id = ? AND human_review_status = 'pending_review' AND ai_assessment_id IS NOT NULL
+                WHERE organization_id = ? AND batch_id = ?
+                  AND human_review_status = 'pending_review' AND ai_assessment_id IS NOT NULL
                 """,
                 postgres_sql="""
                 UPDATE harvest_batches
                 SET human_review_status = %s,
                     human_reviewer_id = %s,
+                    human_reviewer_user_id = %s,
                     human_review_notes = %s,
                     human_reviewed_at = %s,
                     human_override_used = %s
-                WHERE batch_id = %s AND human_review_status = 'pending_review' AND ai_assessment_id IS NOT NULL
+                WHERE organization_id = %s AND batch_id = %s
+                  AND human_review_status = 'pending_review' AND ai_assessment_id IS NOT NULL
                 """,
                 params=(
                     review_status,
-                    review.reviewer_id,
+                    authorized.username,
+                    authorized.user_id,
                     review.notes,
                     review.reviewed_at,
                     override_used,
+                    authorized.organization_id,
                     batch_id,
                 ),
             )
@@ -237,40 +297,56 @@ def apply_human_vision_review(
                 UPDATE harvest_batches
                 SET human_review_status = ?,
                     human_reviewer_id = ?,
+                    human_reviewer_user_id = ?,
                     human_review_notes = ?,
                     human_reviewed_at = ?,
                     human_override_used = ?,
                     effective_quality_factor = ?,
                     ai_defect_severity = ?
-                WHERE batch_id = ? AND human_review_status = 'pending_review' AND ai_assessment_id IS NOT NULL
+                WHERE organization_id = ? AND batch_id = ?
+                  AND human_review_status = 'pending_review' AND ai_assessment_id IS NOT NULL
                 """,
                 postgres_sql="""
                 UPDATE harvest_batches
                 SET human_review_status = %s,
                     human_reviewer_id = %s,
+                    human_reviewer_user_id = %s,
                     human_review_notes = %s,
                     human_reviewed_at = %s,
                     human_override_used = %s,
                     effective_quality_factor = %s,
                     ai_defect_severity = %s
-                WHERE batch_id = %s AND human_review_status = 'pending_review' AND ai_assessment_id IS NOT NULL
+                WHERE organization_id = %s AND batch_id = %s
+                  AND human_review_status = 'pending_review' AND ai_assessment_id IS NOT NULL
                 """,
                 params=(
                     review_status,
-                    review.reviewer_id,
+                    authorized.username,
+                    authorized.user_id,
                     review.notes,
                     review.reviewed_at,
                     override_used,
                     review.effective_quality_factor,
                     review.defect_severity,
+                    authorized.organization_id,
                     batch_id,
                 ),
             )
         if cursor.rowcount != 1:
             raise ValueError("Review was not saved because the batch is no longer pending review.")
 
-def get_batch_vision_audit(conn: Any, batch_id: str) -> dict[str, object]:
+def get_batch_vision_audit(
+    conn: Any,
+    batch_id: str,
+    *,
+    actor: AuthorizationContext,
+) -> dict[str, object]:
     """Retrieve stored vision assessment, review audit fields, and dispatch eligibility."""
+    authorized = require_organization_scope(
+        actor,
+        Permission.OVERVIEW_REPORTS_READ,
+        conn=conn,
+    )
     row = execute_backend_sql(
         conn,
         sqlite_sql="""
@@ -283,7 +359,7 @@ def get_batch_vision_audit(conn: Any, batch_id: str) -> dict[str, object]:
                human_review_notes, human_reviewed_at, human_override_used,
                effective_quality_factor
         FROM harvest_batches
-        WHERE batch_id = ?
+        WHERE organization_id = ? AND batch_id = ?
         """,
         postgres_sql="""
         SELECT batch_id, crop_id, initial_weight_kg, origin_lat, origin_lon,
@@ -295,9 +371,9 @@ def get_batch_vision_audit(conn: Any, batch_id: str) -> dict[str, object]:
                human_review_notes, human_reviewed_at, human_override_used,
                effective_quality_factor
         FROM harvest_batches
-        WHERE batch_id = %s
+        WHERE organization_id = %s AND batch_id = %s
         """,
-        params=(batch_id,),
+        params=(authorized.organization_id, batch_id),
     ).fetchone()
     if row is None:
         raise KeyError(f"Batch not found: {batch_id!r}")
@@ -329,9 +405,14 @@ def get_batch_vision_audit(conn: Any, batch_id: str) -> dict[str, object]:
     return result
 
 
-def ensure_batch_eligible_for_dispatch(conn: sqlite3.Connection, batch_id: str) -> dict[str, object]:
+def ensure_batch_eligible_for_dispatch(
+    conn: sqlite3.Connection,
+    batch_id: str,
+    *,
+    actor: AuthorizationContext,
+) -> dict[str, object]:
     """Raise ValueError if stored batch has a rejected or unreviewed mandatory-review assessment."""
-    audit = get_batch_vision_audit(conn, batch_id)
+    audit = get_batch_vision_audit(conn, batch_id, actor=actor)
     if not audit["is_eligible_for_dispatch"]:
         raise ValueError(
             f"Batch {batch_id!r} is not eligible for dispatch: "
@@ -340,9 +421,14 @@ def ensure_batch_eligible_for_dispatch(conn: sqlite3.Connection, batch_id: str) 
     return audit
 
 
-def build_batch_input_from_stored_batch(conn: sqlite3.Connection, batch_id: str) -> BatchInput:
+def build_batch_input_from_stored_batch(
+    conn: sqlite3.Connection,
+    batch_id: str,
+    *,
+    actor: AuthorizationContext,
+) -> BatchInput:
     """Load a persisted batch into Milestone 2 BatchInput only if eligible for dispatch."""
-    audit = ensure_batch_eligible_for_dispatch(conn, batch_id)
+    audit = ensure_batch_eligible_for_dispatch(conn, batch_id, actor=actor)
     defect: DefectSeverity = audit["ai_defect_severity"]  # type: ignore[assignment]
     return BatchInput(
         batch_id=str(audit["batch_id"]),

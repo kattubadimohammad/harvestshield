@@ -8,22 +8,30 @@ from pathlib import Path
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from harvestshield.authz import DEFAULT_PILOT_ORG_ID, Role
 from harvestshield.db.schema import initialize_database
 from harvestshield.domain.crop_registry import CropRegistry
 
 
-def test_app_shell_starts_without_credentials_or_backend_side_effects() -> None:
+def test_app_shell_starts_without_credentials_or_backend_side_effects(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db_path = tmp_path / "app_shell.db"
+    initialize_database(db_path).close()
+    monkeypatch.setenv("HARVESTSHIELD_DB_PATH", str(db_path))
+    monkeypatch.delenv("HARVESTSHIELD_DATABASE_URL", raising=False)
+    monkeypatch.delenv("HARVESTSHIELD_PUBLIC_DEMO", raising=False)
+
     app_path = Path(__file__).resolve().parents[1] / "app.py"
     app = AppTest.from_file(str(app_path)).run(timeout=15)
 
     assert not app.exception
     assert any("HarvestShield" in title.value for title in app.title)
-    assert any("Overview" in title.value for title in app.title)
-    assert any("Register Batch" in item.value for item in app.info)
+    assert any("Sign in to HarvestShield" in sh.value for sh in app.subheader)
 
 
 def test_human_review_page_updates_form_fields_on_decision_change(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, auth_token_factory
 ) -> None:
     db_path = tmp_path / "review_ui.db"
     conn = initialize_database(db_path)
@@ -40,14 +48,15 @@ def test_human_review_page_updates_form_fields_on_decision_change(
         conn.execute(
             """
             INSERT INTO harvest_batches (
-                batch_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
+                batch_id, organization_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
                 origin_label, origin_lat, origin_lon, ai_assessment_id,
                 ai_quality_factor, ai_confidence, ai_defect_severity, ai_assessment_json,
                 human_review_status, effective_quality_factor
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', ?)
             """,
             (
                 "batch-ui-review-001",
+                DEFAULT_PILOT_ORG_ID,
                 "tomato_firm_ripe",
                 "UI Review Lot",
                 "2026-12-01T08:00:00+05:30",
@@ -69,7 +78,11 @@ def test_human_review_page_updates_form_fields_on_decision_change(
 
     monkeypatch.setenv("HARVESTSHIELD_DB_PATH", str(db_path))
     page_path = Path(__file__).resolve().parents[1] / "pages" / "7_Human_Review.py"
-    app = AppTest.from_file(str(page_path), default_timeout=30).run(timeout=30)
+    app = AppTest.from_file(str(page_path), default_timeout=30)
+    app.session_state["auth_session_token"] = auth_token_factory(
+        db_path, username="ui_reviewer", role=Role.HUMAN_REVIEWER
+    )
+    app.run(timeout=30)
 
     assert not app.exception
     # Initially "Accept AI proposal unchanged" is selected -> no override Q-factor number_input.
@@ -92,18 +105,21 @@ def test_human_review_page_updates_form_fields_on_decision_change(
 
 
 def test_overview_page_survives_config_without_gemini_model_name(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, auth_token_factory
 ) -> None:
     from types import SimpleNamespace
     import harvestshield.config as config_mod
 
     db_path = tmp_path / "overview_resilience.db"
+    token = auth_token_factory(db_path, role=Role.VIEWER)
     legacy_cfg = SimpleNamespace(db_path=db_path)
     monkeypatch.setattr(config_mod.AppConfig, "from_env", classmethod(lambda cls: legacy_cfg))
     monkeypatch.delenv("HARVESTSHIELD_GEMINI_MODEL", raising=False)
 
     page_path = Path(__file__).resolve().parents[1] / "pages" / "1_Overview.py"
-    app = AppTest.from_file(str(page_path), default_timeout=30).run(timeout=30)
+    app = AppTest.from_file(str(page_path), default_timeout=30)
+    app.session_state["auth_session_token"] = token
+    app.run(timeout=30)
 
     assert not app.exception
     assert any("Overview" in title.value for title in app.title)

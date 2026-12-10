@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from authz_test_utils import create_synthetic_context
+from harvestshield.authz import Role
 from harvestshield.db.schema import initialize_database
 from harvestshield.domain.crop_registry import (
     CropRegistry,
@@ -28,6 +30,7 @@ from harvestshield.engine import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+_DISPATCH_ACTOR = create_synthetic_context(Role.OPERATOR)
 
 
 def _make_hub(now_utc: datetime, **overrides: object) -> ColdHubInput:
@@ -189,6 +192,7 @@ def test_direct_dispatch_vs_cold_hub_comparison() -> None:
     hub = _make_hub(now_utc)
 
     result = run_dispatch_optimization(
+        actor=_DISPATCH_ACTOR,
         batch=batch,
         profile=profile,
         params=params,
@@ -244,6 +248,7 @@ def test_all_eight_streamlit_pages_load_without_exception(
     page_rel_path: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    auth_token_factory,
 ) -> None:
     db_path = tmp_path / "all_pages.db"
     conn = initialize_database(db_path)
@@ -253,5 +258,7 @@ def test_all_eight_streamlit_pages_load_without_exception(
         conn.close()
 
     monkeypatch.setenv("HARVESTSHIELD_DB_PATH", str(db_path))
-    app = AppTest.from_file(str(REPO_ROOT / page_rel_path), default_timeout=60).run(timeout=60)
+    app = AppTest.from_file(str(REPO_ROOT / page_rel_path), default_timeout=60)
+    app.session_state["auth_session_token"] = auth_token_factory(db_path)
+    app.run(timeout=60)
     assert not app.exception

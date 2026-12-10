@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 import pytest
 from PIL import Image
 
+from authz_test_utils import create_test_context
+from harvestshield.authz import Role
 from harvestshield.domain.crop_registry import CropRegistry
 from harvestshield.engine import (
     BatchInput,
@@ -461,6 +463,8 @@ def test_gemini_503_service_unavailable_fails_fast_without_retry(
 def test_manual_override_sqlite_persistence_and_milestone2_bridge(
     seeded_conn: sqlite3.Connection,
 ) -> None:
+    assessor = create_test_context(seeded_conn, username="vision_operator", role=Role.OPERATOR)
+    reviewer = create_test_context(seeded_conn, username="vision_reviewer", role=Role.HUMAN_REVIEWER)
     tomato = CropRegistry.get_active_entry(seeded_conn, "tomato_firm_ripe")
     intake = validate_and_sanitize_image(_make_jpeg_bytes(), source_name="lot42.jpg")
     fixed_time = datetime(2026, 11, 28, 6, 0, tzinfo=timezone.utc)
@@ -485,6 +489,7 @@ def test_manual_override_sqlite_persistence_and_milestone2_bridge(
     # Persist initially as pending_review, then apply manual human override.
     save_batch_with_vision_assessment(
         seeded_conn,
+        actor=assessor,
         batch_id="batch_vision_42",
         batch_label="Lot 42 Crate",
         harvest_timestamp="2026-11-28T05:30:00Z",
@@ -495,6 +500,10 @@ def test_manual_override_sqlite_persistence_and_milestone2_bridge(
         assessment=assessed,
         proposal=proposal,
     )
+    assert seeded_conn.execute(
+        "SELECT organization_id FROM harvest_batches WHERE batch_id = ?",
+        ("batch_vision_42",),
+    ).fetchone()["organization_id"] == assessor.organization_id
 
     review = HumanQualityReview(
         reviewer_id="fpo_inspector_02",
@@ -504,15 +513,17 @@ def test_manual_override_sqlite_persistence_and_milestone2_bridge(
         notes="Lower crate layer showed moderate bruising after manual crate dump.",
         reviewed_at="2026-11-28T06:15:00Z",
     )
-    apply_human_vision_review(seeded_conn, batch_id="batch_vision_42", review=review)
+    apply_human_vision_review(
+        seeded_conn, actor=reviewer, batch_id="batch_vision_42", review=review
+    )
 
-    audit = get_batch_vision_audit(seeded_conn, "batch_vision_42")
+    audit = get_batch_vision_audit(seeded_conn, "batch_vision_42", actor=reviewer)
     assert audit["ai_assessment_id"] == "assess_42"
     assert audit["ai_identified_crop"] == "Tomato"
     assert audit["ai_model_name"] == "gemini-3.8-flash"
     assert audit["ai_model_version"] == "gemini-3.8-flash-001"
     assert audit["human_review_status"] == "manually_overridden"
-    assert audit["human_reviewer_id"] == "fpo_inspector_02"
+    assert audit["human_reviewer_id"] == "vision_reviewer"
     assert audit["human_override_used"] == 1
     assert audit["effective_quality_factor"] == pytest.approx(0.78)
     assert audit["ai_defect_severity"] == "moderate"
@@ -536,6 +547,8 @@ def test_manual_override_sqlite_persistence_and_milestone2_bridge(
     assert bridge_audit["is_scientifically_calibrated"] is False
 
     run_res = run_dispatch_optimization(
+        actor=assessor,
+        conn=seeded_conn,
         batch=batch_input,
         profile=tomato.profile,
         params=tomato.parameters,
@@ -599,6 +612,8 @@ def test_manual_override_sqlite_persistence_and_milestone2_bridge(
 def test_accept_unmodified_bypass_prevented_and_exact_match_allowed(
     seeded_conn: sqlite3.Connection,
 ) -> None:
+    assessor = create_test_context(seeded_conn, username="vision_operator", role=Role.OPERATOR)
+    reviewer = create_test_context(seeded_conn, username="vision_reviewer", role=Role.HUMAN_REVIEWER)
     tomato = CropRegistry.get_active_entry(seeded_conn, "tomato_firm_ripe")
     intake = validate_and_sanitize_image(_make_jpeg_bytes(), source_name="ok_crate.jpg")
     fixed_time = datetime(2026, 11, 28, 6, 0, tzinfo=timezone.utc)
@@ -695,6 +710,7 @@ def test_accept_unmodified_bypass_prevented_and_exact_match_allowed(
     )
     save_batch_with_vision_assessment(
         seeded_conn,
+        actor=assessor,
         batch_id="b_acc",
         batch_label="Accepted Lot",
         harvest_timestamp="2026-11-28T05:30:00Z",
@@ -707,10 +723,14 @@ def test_accept_unmodified_bypass_prevented_and_exact_match_allowed(
     )
     # DB-level apply_human_vision_review also rejects sneaky Q_eff under accept_unmodified.
     with pytest.raises(ValueError, match="manual_override"):
-        apply_human_vision_review(seeded_conn, batch_id="b_acc", review=sneaky_q)
+        apply_human_vision_review(
+            seeded_conn, actor=reviewer, batch_id="b_acc", review=sneaky_q
+        )
 
-    apply_human_vision_review(seeded_conn, batch_id="b_acc", review=exact_accept)
-    audit = get_batch_vision_audit(seeded_conn, "b_acc")
+    apply_human_vision_review(
+        seeded_conn, actor=reviewer, batch_id="b_acc", review=exact_accept
+    )
+    audit = get_batch_vision_audit(seeded_conn, "b_acc", actor=reviewer)
     assert audit["human_review_status"] == "accepted_unmodified"
     assert audit["human_override_used"] == 0
     assert audit["is_eligible_for_dispatch"] is True
@@ -720,6 +740,8 @@ def test_accept_unmodified_bypass_prevented_and_exact_match_allowed(
 def test_rejected_review_cannot_overwrite_quality_or_enter_dispatch(
     seeded_conn: sqlite3.Connection,
 ) -> None:
+    assessor = create_test_context(seeded_conn, username="vision_operator", role=Role.OPERATOR)
+    reviewer = create_test_context(seeded_conn, username="vision_reviewer", role=Role.HUMAN_REVIEWER)
     tomato = CropRegistry.get_active_entry(seeded_conn, "tomato_firm_ripe")
     intake = validate_and_sanitize_image(_make_jpeg_bytes())
     fixed_time = datetime(2026, 11, 28, 6, 0, tzinfo=timezone.utc)
@@ -735,6 +757,7 @@ def test_rejected_review_cannot_overwrite_quality_or_enter_dispatch(
 
     save_batch_with_vision_assessment(
         seeded_conn,
+        actor=assessor,
         batch_id="b_rej",
         batch_label="Rejected Lot",
         harvest_timestamp="2026-11-28T05:30:00Z",
@@ -754,11 +777,13 @@ def test_rejected_review_cannot_overwrite_quality_or_enter_dispatch(
         notes="Photo was taken from neighboring rotten cull bin, not this lot.",
         reviewed_at="2026-11-28T06:25:00Z",
     )
-    apply_human_vision_review(seeded_conn, batch_id="b_rej", review=reject_review)
+    apply_human_vision_review(
+        seeded_conn, actor=reviewer, batch_id="b_rej", review=reject_review
+    )
 
-    audit = get_batch_vision_audit(seeded_conn, "b_rej")
+    audit = get_batch_vision_audit(seeded_conn, "b_rej", actor=reviewer)
     assert audit["human_review_status"] == "rejected_mismatch_or_invalid"
-    assert audit["human_reviewer_id"] == "fpo_inspector_09"
+    assert audit["human_reviewer_id"] == "vision_reviewer"
     # Rejection must NOT overwrite stored effective_quality_factor or defect_severity with rejected inputs.
     assert audit["effective_quality_factor"] == pytest.approx(0.90)
     assert audit["ai_defect_severity"] == "low"
@@ -766,9 +791,9 @@ def test_rejected_review_cannot_overwrite_quality_or_enter_dispatch(
     assert audit["dispatch_ineligible_reason"] == "REJECTED_VISION_ASSESSMENT"
 
     with pytest.raises(ValueError, match="not eligible for dispatch"):
-        ensure_batch_eligible_for_dispatch(seeded_conn, "b_rej")
+        ensure_batch_eligible_for_dispatch(seeded_conn, "b_rej", actor=reviewer)
     with pytest.raises(ValueError, match="not eligible for dispatch"):
-        build_batch_input_from_stored_batch(seeded_conn, "b_rej")
+        build_batch_input_from_stored_batch(seeded_conn, "b_rej", actor=reviewer)
 
     # Even manual BatchInput construction with rejected review status is blocked by Milestone 2 guard.
     with pytest.raises(ValueError, match="rejected_mismatch_or_invalid"):
@@ -796,6 +821,8 @@ def test_rejected_review_cannot_overwrite_quality_or_enter_dispatch(
     )
     with pytest.raises(ValueError, match="rejected vision review"):
         run_dispatch_optimization(
+            actor=assessor,
+            conn=seeded_conn,
             batch=bypassed_batch,
             profile=tomato.profile,
             params=tomato.parameters,

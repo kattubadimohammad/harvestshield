@@ -23,6 +23,8 @@ from datetime import date, datetime, time, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from harvestshield.authz.models import AuthorizationContext, Permission
+from harvestshield.authz.service import require_permission
 from harvestshield.db.connection import execute_backend_sql, is_postgres_connection
 
 from harvestshield.integrations.market_prices.exceptions import (
@@ -82,10 +84,12 @@ class MandiPriceRepository:
         self,
         conn: Any,
         *,
+        actor: AuthorizationContext | None = None,
         fresh_ttl_hours: float = 48.0,    # 2 days
         stale_ttl_hours: float = 168.0,   # 7 days
     ) -> None:
         self._conn = conn
+        self._actor = actor
         self._fresh_ttl_hours = fresh_ttl_hours
         self._stale_ttl_hours = stale_ttl_hours
 
@@ -93,8 +97,18 @@ class MandiPriceRepository:
     # Writes
     # ------------------------------------------------------------------
 
-    def upsert(self, price: NormalizedMandiPrice) -> int | None:
+    def upsert(
+        self,
+        price: NormalizedMandiPrice,
+        *,
+        actor: AuthorizationContext | None = None,
+    ) -> int | None:
         """Insert or update one logical source observation and refresh provenance."""
+        require_permission(
+            actor or self._actor,
+            Permission.MARKET_WEATHER_FETCH,
+            conn=self._conn,
+        )
         if price.market_id is None or price.crop_id is None:
             return None
         fetch_ts = price.fetch_timestamp_utc.astimezone(timezone.utc).strftime(
@@ -173,11 +187,21 @@ class MandiPriceRepository:
             ).fetchone()
         return int(row["price_id"]) if row else None
 
-    def upsert_many(self, prices: list[NormalizedMandiPrice]) -> list[int]:
+    def upsert_many(
+        self,
+        prices: list[NormalizedMandiPrice],
+        *,
+        actor: AuthorizationContext | None = None,
+    ) -> list[int]:
         """Upsert a batch of prices; returns list of inserted rowids (None values excluded)."""
+        require_permission(
+            actor or self._actor,
+            Permission.MARKET_WEATHER_FETCH,
+            conn=self._conn,
+        )
         inserted: list[int] = []
         for price in prices:
-            rowid = self.upsert(price)
+            rowid = self.upsert(price, actor=actor)
             if rowid is not None:
                 inserted.append(rowid)
         return inserted

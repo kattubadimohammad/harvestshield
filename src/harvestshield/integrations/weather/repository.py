@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from harvestshield.authz.models import AuthorizationContext, Permission
+from harvestshield.authz.service import record_authorization_denial, require_permission
 from harvestshield.db.connection import execute_backend_sql
 from harvestshield.engine.models import WeatherSegment
 from harvestshield.integrations.weather.exceptions import (
@@ -45,60 +47,196 @@ def _round_coord(val: float) -> float:
     return round(val, 4)
 
 
+def _require_weather_actor(
+    conn: Any, actor: AuthorizationContext | None
+) -> AuthorizationContext:
+    authorized = require_permission(
+        actor, Permission.MARKET_WEATHER_FETCH, conn=conn
+    )
+    if (
+        not authorized.organization_id
+        or authorized.organization_status != "active"
+    ):
+        record_authorization_denial(conn, authorized)
+        raise PermissionError(
+            "Authorization denied: active organization context is required."
+        )
+    return authorized
+
+
+def _batch_belongs_to_actor(
+    conn: Any,
+    actor: AuthorizationContext,
+    batch_id: str,
+    *,
+    lock: bool = False,
+) -> bool:
+    if not actor.organization_id:
+        return False
+    suffix = (
+        " FOR UPDATE"
+        if lock and getattr(conn, "backend", None) == "postgresql"
+        else ""
+    )
+    row = execute_backend_sql(
+        conn,
+        sqlite_sql="""
+        SELECT 1 FROM harvest_batches
+        WHERE organization_id = ? AND batch_id = ?
+        """,
+        postgres_sql=f"""
+        SELECT 1 FROM harvest_batches
+        WHERE organization_id = %s AND batch_id = %s{suffix}
+        """,
+        params=(actor.organization_id, batch_id),
+    ).fetchone()
+    return row is not None
+
+
+def _deny_batch_access(conn: Any, actor: AuthorizationContext) -> None:
+    record_authorization_denial(conn, actor)
+    raise PermissionError(
+        "Authorization denied: batch is unavailable in the active organization."
+    )
+
+
 def save_weather_observations(
     conn: Any,
     fetch_result: WeatherFetchResult,
     *,
+    actor: AuthorizationContext | None = None,
     batch_id: str | None = None,
 ) -> int:
-    """Persist validated hourly weather observations into weather_observations."""
+    """Persist shared observations and optional organization-owned batch links."""
+    authorized = _require_weather_actor(conn, actor)
+    if fetch_result.weather_source_mode == "user_override_assumption":
+        raise ValueError("User weather assumptions are transient and cannot be persisted.")
     lat = _round_coord(fetch_result.origin_latitude)
     lon = _round_coord(fetch_result.origin_longitude)
     fetched_iso = _to_iso_z(fetch_result.fetched_at)
+    associated_iso = _to_iso_z(datetime.now(timezone.utc))
     count = 0
 
     with conn:
-        for obs in fetch_result.observations:
-            hour_iso = _to_iso_z(obs.forecast_hour_utc)
-            execute_backend_sql(
-                conn,
-                sqlite_sql="""
-                INSERT INTO weather_observations (
-                    batch_id, latitude, longitude, forecast_hour_utc,
-                    temperature_2m_c, relative_humidity_pct, weather_source_mode, fetched_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(latitude, longitude, forecast_hour_utc, weather_source_mode)
-                DO UPDATE SET
-                    batch_id = COALESCE(excluded.batch_id, weather_observations.batch_id),
-                    temperature_2m_c = excluded.temperature_2m_c,
-                    relative_humidity_pct = excluded.relative_humidity_pct,
-                    fetched_at = excluded.fetched_at
-                """,
-                postgres_sql="""
-                INSERT INTO weather_observations (
-                    batch_id, latitude, longitude, forecast_hour_utc,
-                    temperature_2m_c, relative_humidity_pct, weather_source_mode, fetched_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT(latitude, longitude, forecast_hour_utc, weather_source_mode)
-                DO UPDATE SET
-                    batch_id = COALESCE(EXCLUDED.batch_id, weather_observations.batch_id),
-                    temperature_2m_c = EXCLUDED.temperature_2m_c,
-                    relative_humidity_pct = EXCLUDED.relative_humidity_pct,
-                    fetched_at = EXCLUDED.fetched_at
-                """,
-                params=(
-                    batch_id,
-                    lat,
-                    lon,
-                    hour_iso,
-                    obs.temperature_2m_c,
-                    obs.relative_humidity_pct,
-                    fetch_result.weather_source_mode,
-                    fetched_iso,
-                ),
-            )
-            count += 1
+        raw_connection = getattr(conn, "raw_connection", conn)
+        if (
+            getattr(conn, "backend", "sqlite") == "sqlite"
+            and not raw_connection.in_transaction
+        ):
+            raw_connection.execute("BEGIN")
+        denied_batch = (
+            batch_id is not None
+            and not _batch_belongs_to_actor(conn, authorized, batch_id, lock=True)
+        )
+        if not denied_batch:
+            for obs in fetch_result.observations:
+                hour_iso = _to_iso_z(obs.forecast_hour_utc)
+                execute_backend_sql(
+                    conn,
+                    sqlite_sql="""
+                    INSERT INTO weather_observations (
+                        latitude, longitude, forecast_hour_utc,
+                        temperature_2m_c, relative_humidity_pct, weather_source_mode, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(latitude, longitude, forecast_hour_utc, weather_source_mode)
+                    DO UPDATE SET
+                        temperature_2m_c = excluded.temperature_2m_c,
+                        relative_humidity_pct = excluded.relative_humidity_pct,
+                        fetched_at = excluded.fetched_at
+                    """,
+                    postgres_sql="""
+                    INSERT INTO weather_observations (
+                        latitude, longitude, forecast_hour_utc,
+                        temperature_2m_c, relative_humidity_pct, weather_source_mode, fetched_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT(latitude, longitude, forecast_hour_utc, weather_source_mode)
+                    DO UPDATE SET
+                        temperature_2m_c = EXCLUDED.temperature_2m_c,
+                        relative_humidity_pct = EXCLUDED.relative_humidity_pct,
+                        fetched_at = EXCLUDED.fetched_at
+                    """,
+                    params=(
+                        lat,
+                        lon,
+                        hour_iso,
+                        obs.temperature_2m_c,
+                        obs.relative_humidity_pct,
+                        fetch_result.weather_source_mode,
+                        fetched_iso,
+                    ),
+                )
+                count += 1
+                if batch_id is not None:
+                    weather_row = execute_backend_sql(
+                        conn,
+                        sqlite_sql="""
+                        SELECT weather_id FROM weather_observations
+                        WHERE latitude = ? AND longitude = ?
+                          AND forecast_hour_utc = ? AND weather_source_mode = ?
+                        """,
+                        postgres_sql="""
+                        SELECT weather_id FROM weather_observations
+                        WHERE latitude = %s AND longitude = %s
+                          AND forecast_hour_utc = %s AND weather_source_mode = %s
+                        """,
+                        params=(lat, lon, hour_iso, fetch_result.weather_source_mode),
+                    ).fetchone()
+                    if weather_row is None:
+                        raise RuntimeError("Persisted weather observation could not be reloaded.")
+                    execute_backend_sql(
+                        conn,
+                        sqlite_sql="""
+                        INSERT INTO batch_weather_associations (
+                            organization_id, batch_id, weather_id, associated_at
+                        ) VALUES (?, ?, ?, ?)
+                        ON CONFLICT (organization_id, batch_id, weather_id) DO NOTHING
+                        """,
+                        postgres_sql="""
+                        INSERT INTO batch_weather_associations (
+                            organization_id, batch_id, weather_id, associated_at
+                        ) VALUES (%s, %s, %s, %s)
+                        ON CONFLICT (organization_id, batch_id, weather_id) DO NOTHING
+                        """,
+                        params=(
+                            authorized.organization_id,
+                            batch_id,
+                            weather_row["weather_id"],
+                            associated_iso,
+                        ),
+                    )
+
+    if batch_id is not None and denied_batch:
+        _deny_batch_access(conn, authorized)
     return count
+
+
+def load_batch_weather_associations(
+    conn: Any,
+    *,
+    actor: AuthorizationContext | None,
+    batch_id: str,
+) -> tuple[dict[str, Any], ...]:
+    """Read only the active organization's private weather-to-batch associations."""
+    authorized = _require_weather_actor(conn, actor)
+    if not _batch_belongs_to_actor(conn, authorized, batch_id):
+        _deny_batch_access(conn, authorized)
+    rows = execute_backend_sql(
+        conn,
+        sqlite_sql="""
+        SELECT a.batch_id, a.weather_id, a.associated_at
+        FROM batch_weather_associations a
+        WHERE a.organization_id = ? AND a.batch_id = ?
+        ORDER BY a.associated_at, a.weather_id
+        """,
+        postgres_sql="""
+        SELECT a.batch_id, a.weather_id, a.associated_at
+        FROM batch_weather_associations a
+        WHERE a.organization_id = %s AND a.batch_id = %s
+        ORDER BY a.associated_at, a.weather_id
+        """,
+        params=(authorized.organization_id, batch_id),
+    ).fetchall()
+    return tuple(dict(row) for row in rows)
 
 
 def load_cached_weather(
@@ -204,8 +342,9 @@ def load_cached_weather(
 
 def get_weather_for_origin(
     *,
-    conn: sqlite3.Connection,
+    conn: Any,
     client: OpenMeteoClient,
+    actor: AuthorizationContext | None = None,
     latitude: float,
     longitude: float,
     now_utc: datetime,
@@ -217,6 +356,11 @@ def get_weather_for_origin(
     allow_nulls_outside_window: bool = False,
 ) -> tuple[WeatherFetchResult, tuple[str, ...]]:
     """Fetch live Open-Meteo weather, persist to SQLite, or fall back to valid SQLite cache."""
+    authorized = _require_weather_actor(conn, actor)
+    if batch_id is not None and not _batch_belongs_to_actor(
+        conn, authorized, batch_id
+    ):
+        _deny_batch_access(conn, authorized)
     if now_utc.tzinfo is None:
         raise ValueError("now_utc must be timezone-aware")
 
@@ -228,7 +372,7 @@ def get_weather_for_origin(
             required_duration_hours=required_duration_hours,
             allow_nulls_outside_window=allow_nulls_outside_window,
         )
-        save_weather_observations(conn, live_res, batch_id=batch_id)
+        save_weather_observations(conn, live_res, actor=authorized, batch_id=batch_id)
         warnings: tuple[str, ...] = (
             ("WEATHER_OUTSIDE_WINDOW_NULLS_IGNORED",)
             if live_res.skipped_null_hours_utc
