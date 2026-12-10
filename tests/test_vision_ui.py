@@ -136,15 +136,18 @@ def test_persist_assessment_attaches_to_existing_batch_and_keeps_review_pending(
 def test_persist_assessment_rejects_wrong_batch_or_duplicate(seeded_conn):
     actor = create_test_context(seeded_conn, username="vision_operator", role=Role.OPERATOR)
     _insert_batch(seeded_conn, actor.organization_id)
+
+    # Existing batch, but assessment references a different batch.
     with pytest.raises(ValueError, match="does not match"):
         persist_vision_assessment_for_batch(
             seeded_conn,
             actor=actor,
-            batch_id="another_batch",
-            assessment=_assessment(),
+            batch_id="batch_vision_ui",
+            assessment=_assessment(batch_id="another_batch"),
             proposal=_proposal(),
         )
 
+    # Correct batch and assessment should succeed.
     persist_vision_assessment_for_batch(
         seeded_conn,
         actor=actor,

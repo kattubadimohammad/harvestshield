@@ -67,6 +67,12 @@ def save_batch_with_vision_assessment(
             raise PermissionError(
                 "Authorization denied: the reviewer must belong to the batch organization."
             )
+        if reviewer.user_id == creator.user_id:
+            record_authorization_denial(conn, reviewer)
+            raise PermissionError(
+                "Separation of duties violation: the batch creator cannot review their own batch."
+            )
+
         if reviewer.user_id == assessor.user_id:
             record_authorization_denial(conn, reviewer)
             raise PermissionError(

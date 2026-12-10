@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import sqlite3
+from dataclasses import replace
 from datetime import datetime, timezone
 
 import pytest
@@ -22,6 +23,7 @@ from harvestshield.engine import (
     WeatherSegment,
     run_dispatch_optimization,
 )
+import harvestshield.integrations.vision.repository as vision_repository
 from harvestshield.integrations.vision import (
     EmptyImageError,
     GeminiVisionClient,
@@ -858,3 +860,72 @@ def test_rejected_review_cannot_overwrite_quality_or_enter_dispatch(
             price_adj=PriceAdjustmentConfig(),
         )
 
+
+def test_legacy_inline_review_rejects_batch_creator_as_reviewer(
+    seeded_conn: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    creator = create_test_context(
+        seeded_conn, username="inline_review_creator", role=Role.OPERATOR
+    )
+    # Model an authorized reviewer context for the same user so this test reaches
+    # the backend separation-of-duties check rather than failing at RBAC first.
+    reviewer = replace(creator, role=Role.HUMAN_REVIEWER)
+    monkeypatch.setattr(
+        vision_repository,
+        "require_organization_scope",
+        lambda actor, permission, conn: reviewer,
+    )
+
+    tomato = CropRegistry.get_active_entry(seeded_conn, "tomato_firm_ripe")
+    intake = validate_and_sanitize_image(_make_jpeg_bytes())
+    assessed = GeminiVisionClient(
+        VisionConfig(api_key="test-key"),
+        backend_caller=lambda m, b, p, t: (
+            json.dumps(_valid_raw_payload()),
+            "gemini-3.8-flash-001",
+        ),
+    ).assess_produce_image(
+        image_intake=intake,
+        selected_profile=tomato.profile,
+        batch_id="inline_creator_review_batch",
+        assessment_id="inline_creator_review_assessment",
+    )
+    proposal = propose_uncalibrated_q_eff(assessed)
+    review = HumanQualityReview(
+        reviewer_id=creator.username,
+        decision="accept_unmodified",
+        effective_quality_factor=proposal.proposed_q_eff,
+        defect_severity="low",
+        notes="Creator must not approve their own batch.",
+        reviewed_at="2026-12-10T12:00:00Z",
+    )
+
+    with pytest.raises(PermissionError, match="batch creator cannot review"):
+        save_batch_with_vision_assessment(
+            seeded_conn,
+            actor=creator,
+            review_actor=reviewer,
+            batch_id="inline_creator_review_batch",
+            batch_label="Creator Review Test",
+            harvest_timestamp="2026-12-10T11:00:00Z",
+            initial_weight_kg=100.0,
+            origin_label="Kolar",
+            origin_lat=13.1367,
+            origin_lon=78.1292,
+            assessment=assessed,
+            proposal=proposal,
+            human_review=review,
+        )
+
+    assert seeded_conn.execute(
+        "SELECT COUNT(*) FROM harvest_batches WHERE batch_id = ?",
+        ("inline_creator_review_batch",),
+    ).fetchone()[0] == 0
+    assert seeded_conn.execute(
+        """
+        SELECT COUNT(*) FROM auth_events
+        WHERE event_type = 'authorization_denied' AND user_id = ?
+        """,
+        (creator.user_id,),
+    ).fetchone()[0] == 1
