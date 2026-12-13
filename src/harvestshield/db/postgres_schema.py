@@ -606,6 +606,10 @@ POSTGRES_ORG_OWNERSHIP_STATEMENTS: tuple[str, ...] = (
         ON dispatch_recommendations (organization_id, batch_id, rec_id)
     """,
     """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_actual_batch_outcomes_org_batch
+        ON actual_batch_outcomes (organization_id, batch_id)
+    """,
+    """
     DO $$
     BEGIN
         IF NOT EXISTS (

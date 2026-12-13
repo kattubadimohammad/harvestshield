@@ -250,6 +250,9 @@ def test_live_postgres_integration_if_configured() -> None:
         now_utc = datetime.now(timezone.utc)
         synth_batch_id = "pg_b1_synth_batch"
         synth_mkt_id = "pg_b1_synth_mkt"
+        actor = create_test_context(
+            conn, username="dispatch_operator", role=Role.OPERATOR
+        )
         try:
             with conn:
                 conn.execute(
@@ -265,13 +268,14 @@ def test_live_postgres_integration_if_configured() -> None:
                 conn.execute(
                     """
                     INSERT INTO harvest_batches (
-                        batch_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
+                        organization_id, batch_id, crop_id, batch_label, harvest_timestamp, initial_weight_kg,
                         origin_label, origin_lat, origin_lon, effective_quality_factor,
                         ai_defect_severity, human_review_status
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (batch_id) DO NOTHING
                     """,
                     (
+                        actor.organization_id,
                         synth_batch_id,
                         "tomato_firm_ripe",
                         "PG B1 Synth Lot",
@@ -285,9 +289,6 @@ def test_live_postgres_integration_if_configured() -> None:
                         "accepted_unmodified",
                     ),
                 )
-            actor = create_test_context(
-                conn, username="dispatch_operator", role=Role.OPERATOR
-            )
             opt_res = run_dispatch_optimization(
                 actor=actor,
                 conn=conn,
@@ -786,14 +787,36 @@ def test_stage_b3_ui_db_session_lifecycle_and_pages(
     # If live test PG URL is set, verify Overview & Reports & History against live PostgreSQL.
     live_pg = os.environ.get("HARVESTSHIELD_TEST_POSTGRES_URL", "").strip()
     if live_pg:
-        monkeypatch.setenv("HARVESTSHIELD_DATABASE_URL", live_pg)
-        pg_overview = AppTest.from_file(str(repo_root / "pages" / "1_Overview.py"), default_timeout=60).run(timeout=60)
-        assert not pg_overview.exception
-        assert any("PostgreSQL (Persistent)" in cap.value for cap in pg_overview.caption)
-        assert not any("pooler.supabase.com" in cap.value for cap in pg_overview.caption)
+        from authz_test_utils import _USER_PASSWORD
+        from harvestshield.auth import authenticate_user, revoke_session
 
-        pg_history = AppTest.from_file(str(repo_root / "pages" / "6_Reports_History.py"), default_timeout=60).run(timeout=60)
-        assert not pg_history.exception
+        monkeypatch.setenv("HARVESTSHIELD_DATABASE_URL", live_pg)
+        pg_cfg = AppConfig.from_env(database_url_override=live_pg)
+        pg_conn = initialize_database_for_config(pg_cfg)
+        pg_session_id: str | None = None
+        try:
+            create_test_context(pg_conn, username="pg_b3_viewer", role=Role.VIEWER)
+            pg_auth = authenticate_user(
+                pg_conn, username="pg_b3_viewer", password=_USER_PASSWORD
+            )
+            assert pg_auth.raw_token is not None and pg_auth.session is not None
+            pg_session_id = pg_auth.session.session_id
+
+            pg_overview = AppTest.from_file(str(repo_root / "pages" / "1_Overview.py"), default_timeout=60)
+            pg_overview.session_state["auth_session_token"] = pg_auth.raw_token
+            pg_overview.run(timeout=60)
+            assert not pg_overview.exception
+            assert any("PostgreSQL (Persistent)" in cap.value for cap in pg_overview.caption)
+            assert not any("pooler.supabase.com" in cap.value for cap in pg_overview.caption)
+
+            pg_history = AppTest.from_file(str(repo_root / "pages" / "6_Reports_History.py"), default_timeout=60)
+            pg_history.session_state["auth_session_token"] = pg_auth.raw_token
+            pg_history.run(timeout=60)
+            assert not pg_history.exception
+        finally:
+            if pg_session_id is not None:
+                revoke_session(pg_conn, pg_session_id)
+            pg_conn.close()
 
 
 def test_postgres_migration_initialization_caching_and_restart_reset(
@@ -1097,8 +1120,73 @@ def test_postgres_organization_ownership_ddl_is_explicit_and_fail_closed() -> No
     assert "CHECK (organization_id IS NOT NULL) NOT VALID" in ownership_migration
     assert "harvestshield_prevent_recommendation_owner_change" in ownership_migration
     assert "FOREIGN KEY (organization_id, batch_id)" in ownership_migration
+    assert "CREATE UNIQUE INDEX IF NOT EXISTS idx_actual_batch_outcomes_org_batch" in ownership_migration
+    assert "ON actual_batch_outcomes (organization_id, batch_id)" in ownership_migration
     assert "legacy_organization_ownership" in ownership_migration
     assert "legacy_ownership_quarantine" in ownership_migration
+
+
+def test_actual_batch_outcomes_org_batch_uniqueness_and_null_compatibility(tmp_path: Path) -> None:
+    from psycopg import adapt
+    from psycopg._queries import PostgresQuery
+    from harvestshield.db.postgres_schema import POSTGRES_ORG_OWNERSHIP_STATEMENTS
+
+    # 1. All 0004 statements (including idx_actual_batch_outcomes_org_batch) parse cleanly in Psycopg 3.
+    for stmt in POSTGRES_ORG_OWNERSHIP_STATEMENTS:
+        query = PostgresQuery(adapt.Transformer())
+        query.convert(stmt, ())
+
+    # 2. Verify SQLite parity: duplicate non-NULL (organization_id, batch_id) is rejected,
+    #    while repeated initialization remains idempotent.
+    db_path = tmp_path / "outcomes_unique.db"
+    cfg = AppConfig.from_env(db_path_override=db_path, database_url_override="")
+    conn = initialize_database_for_config(cfg)
+    try:
+        CropRegistry.seed_defaults(conn)
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO market_locations (
+                    market_id, market_name, agmarknet_market_name, district, state,
+                    latitude, longitude, is_verified
+                ) VALUES ('mkt_u1', 'Mandi U1', 'Mandi U1', 'Kolar', 'Karnataka', 13.13, 78.13, 1)
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO harvest_batches (
+                    batch_id, organization_id, crop_id, batch_label, harvest_timestamp,
+                    initial_weight_kg, origin_label, origin_lat, origin_lon, effective_quality_factor
+                ) VALUES ('batch_u1', 'pilot-default', 'tomato_firm_ripe', 'Lot U1',
+                          '2026-12-01T08:00:00Z', 100.0, 'Kolar', 13.13, 78.13, 0.9)
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO actual_batch_outcomes (
+                    organization_id, batch_id, actual_market_id,
+                    actual_sold_weight_kg, actual_spoilage_kg,
+                    actual_sale_price_inr_per_kg, actual_total_costs_inr, actual_net_return_inr
+                ) VALUES ('pilot-default', 'batch_u1', 'mkt_u1', 90.0, 10.0, 20.0, 100.0, 1700.0)
+                """
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO actual_batch_outcomes (
+                        organization_id, batch_id, actual_market_id,
+                        actual_sold_weight_kg, actual_spoilage_kg,
+                        actual_sale_price_inr_per_kg, actual_total_costs_inr, actual_net_return_inr
+                    ) VALUES ('pilot-default', 'batch_u1', 'mkt_u1', 85.0, 15.0, 21.0, 120.0, 1665.0)
+                    """
+                )
+    finally:
+        conn.close()
+
+    # Repeated initialization remains safe.
+    conn2 = initialize_database_for_config(cfg)
+    conn2.close()
 
 
 def test_postgres_operational_data_migration_is_additive_and_scoped() -> None:
