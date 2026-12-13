@@ -2002,3 +2002,186 @@ def test_operational_data_migration_rolls_back_on_failure(
     assert seeded_conn.execute(
         "SELECT market_id FROM market_locations WHERE market_id = 'rollback_market'"
     ).fetchone() is not None
+
+
+def test_actual_batch_outcomes_ownership_triggers_and_fk_protections(
+    seeded_conn: sqlite3.Connection,
+) -> None:
+    seeded_conn.execute(
+        "INSERT INTO organizations (org_id, slug, name) VALUES ('org-b', 'org-b', 'FPO B')"
+    )
+    _insert_test_market(seeded_conn, "mkt_outcome_scope")
+
+    for batch_id, organization_id in (
+        ("batch_org_a1", "pilot-default"),
+        ("batch_org_a2", "pilot-default"),
+        ("batch_org_a3", "pilot-default"),
+        ("batch_org_b", "org-b"),
+    ):
+        seeded_conn.execute(
+            """
+            INSERT INTO harvest_batches (
+                batch_id, organization_id, crop_id, batch_label, harvest_timestamp,
+                initial_weight_kg, origin_label, origin_lat, origin_lon,
+                effective_quality_factor
+            ) VALUES (?, ?, 'tomato_firm_ripe', ?, '2026-11-28T06:00:00Z',
+                      100.0, 'Baramati', 18.15, 74.58, 0.9)
+            """,
+            (batch_id, organization_id, batch_id),
+        )
+
+    param_id = seeded_conn.execute(
+        "SELECT param_id FROM crop_deterioration_parameters "
+        "WHERE crop_id = 'tomato_firm_ripe' AND is_active = 1"
+    ).fetchone()["param_id"]
+    rec_sql = """
+        INSERT INTO dispatch_recommendations (
+            run_id, organization_id, batch_id, crop_param_id, strategy_type,
+            target_market_id, cold_facility_id, hold_hours, est_transit_hours,
+            transit_time_source, est_road_distance_km, f_mass, cumulative_d,
+            f_cull, arrival_condition_tier, price_basis_type,
+            observed_base_price_inr_per_kg, price_multiplier_applied,
+            effective_price_inr_per_kg, est_marketable_qty_kg,
+            est_spoilage_loss_kg, gross_revenue_inr, pack_cost_inr,
+            precool_cost_inr, labor_cost_inr, transport_cost_inr,
+            cold_storage_cost_inr, mandi_fees_inr, net_return_inr, rank_order,
+            is_feasible, calibration_status, price_multiplier_status,
+            q10_interval_status, q10_low_temp_mode, q10_high_temp_mode,
+            engine_version, input_snapshot_json
+        ) VALUES (
+            ?, ?, ?, ?, 'direct_dispatch', 'mkt_outcome_scope', NULL, 0.0, 2.0,
+            'speed_estimate', 25.0, 0.99, 0.1, 0.0, 'Tier 1 (High)',
+            'observed_agmarknet', 20.0, 1.0, 20.0, 99.0, 1.0, 1980.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1980.0, 1, 1,
+            'uncalibrated_illustrative_default', 'observed_no_multiplier',
+            'within_interval', 'extrapolate_with_warning',
+            'extrapolate_with_warning', 'test-engine', '{}'
+        )
+    """
+    rec_a1 = seeded_conn.execute(
+        rec_sql, ("run_a1", "pilot-default", "batch_org_a1", param_id)
+    ).lastrowid
+    rec_a2 = seeded_conn.execute(
+        rec_sql, ("run_a2", "pilot-default", "batch_org_a2", param_id)
+    ).lastrowid
+    rec_b = seeded_conn.execute(
+        rec_sql, ("run_b1", "org-b", "batch_org_b", param_id)
+    ).lastrowid
+
+    outcome_insert_sql = """
+        INSERT INTO actual_batch_outcomes (
+            organization_id, batch_id, chosen_rec_id, actual_market_id,
+            actual_sold_weight_kg, actual_spoilage_kg, actual_sale_price_inr_per_kg,
+            actual_total_costs_inr, actual_net_return_inr
+        ) VALUES (?, ?, ?, 'mkt_outcome_scope', 90.0, 10.0, 20.0, 100.0, 1700.0)
+    """
+
+    # 1. Cross-organization batch is rejected by the composite FK, not the recommendation trigger.
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY constraint failed"):
+        seeded_conn.execute(outcome_insert_sql, ("org-b", "batch_org_a1", None))
+
+    # 2. Cross-organization chosen_rec_id is rejected on INSERT by the ownership trigger.
+    with pytest.raises(
+        sqlite3.IntegrityError,
+        match="outcome recommendation must match organization and batch",
+    ):
+        seeded_conn.execute(outcome_insert_sql, ("pilot-default", "batch_org_a1", rec_b))
+
+    # 3. Same-organization but different-batch chosen_rec_id is rejected on INSERT by the trigger.
+    with pytest.raises(
+        sqlite3.IntegrityError,
+        match="outcome recommendation must match organization and batch",
+    ):
+        seeded_conn.execute(outcome_insert_sql, ("pilot-default", "batch_org_a1", rec_a2))
+
+    # 4. Valid same-organization batch + recommendation and NULL chosen_rec_id are accepted.
+    outcome_a1 = seeded_conn.execute(
+        outcome_insert_sql, ("pilot-default", "batch_org_a1", rec_a1)
+    ).lastrowid
+    outcome_a2 = seeded_conn.execute(
+        outcome_insert_sql, ("pilot-default", "batch_org_a2", None)
+    ).lastrowid
+
+    # 5. Cross-org and same-org/different-batch chosen_rec_id are rejected on UPDATE by the trigger.
+    with pytest.raises(
+        sqlite3.IntegrityError,
+        match="outcome recommendation must match organization and batch",
+    ):
+        seeded_conn.execute(
+            "UPDATE actual_batch_outcomes SET chosen_rec_id = ? WHERE outcome_id = ?",
+            (rec_b, outcome_a1),
+        )
+    with pytest.raises(
+        sqlite3.IntegrityError,
+        match="outcome recommendation must match organization and batch",
+    ):
+        seeded_conn.execute(
+            "UPDATE actual_batch_outcomes SET chosen_rec_id = ? WHERE outcome_id = ?",
+            (rec_a2, outcome_a1),
+        )
+    seeded_conn.execute(
+        "UPDATE actual_batch_outcomes SET chosen_rec_id = ? WHERE outcome_id = ?",
+        (rec_a2, outcome_a2),
+    )
+
+    # 6. With PRAGMA foreign_keys = OFF, SQLite triggers still block ownership mismatches.
+    seeded_conn.execute("PRAGMA foreign_keys = OFF;")
+    try:
+        with pytest.raises(
+            sqlite3.IntegrityError,
+            match="outcome recommendation must match organization and batch",
+        ):
+            seeded_conn.execute(
+                outcome_insert_sql, ("pilot-default", "batch_org_a3", rec_b)
+            )
+        with pytest.raises(
+            sqlite3.IntegrityError,
+            match="outcome recommendation must match organization and batch",
+        ):
+            seeded_conn.execute(
+                outcome_insert_sql, ("pilot-default", "batch_org_a3", rec_a1)
+            )
+        with pytest.raises(
+            sqlite3.IntegrityError,
+            match="outcome recommendation must match organization and batch",
+        ):
+            seeded_conn.execute(
+                "UPDATE actual_batch_outcomes SET chosen_rec_id = ? WHERE outcome_id = ?",
+                (rec_b, outcome_a1),
+            )
+        with pytest.raises(
+            sqlite3.IntegrityError,
+            match="recommendation ownership cannot diverge from its outcome",
+        ):
+            seeded_conn.execute(
+                "UPDATE dispatch_recommendations SET batch_id = 'batch_org_a3' WHERE rec_id = ?",
+                (rec_a1,),
+            )
+    finally:
+        seeded_conn.execute("PRAGMA foreign_keys = ON;")
+
+
+def test_actual_batch_outcomes_postgres_trigger_parity() -> None:
+    from harvestshield.db.postgres_schema import (
+        POSTGRES_ORG_OWNERSHIP_STATEMENTS,
+        POSTGRES_SCHEMA_STATEMENTS,
+    )
+
+    base_sql = "\n".join(POSTGRES_SCHEMA_STATEMENTS)
+    assert "UNIQUE (organization_id, batch_id, rec_id)" in base_sql
+    assert "UNIQUE (organization_id, batch_id)" in base_sql
+    assert "FOREIGN KEY (organization_id, batch_id)" in base_sql
+
+    transition_sql = "\n".join(POSTGRES_ORG_OWNERSHIP_STATEMENTS)
+    assert "trg_outcome_recommendation_owner" in transition_sql
+    assert "BEFORE INSERT OR UPDATE OF organization_id, batch_id, chosen_rec_id" in transition_sql
+    assert "ON actual_batch_outcomes" in transition_sql
+    assert "WHERE rec_id = NEW.chosen_rec_id" in transition_sql
+    assert "AND organization_id = NEW.organization_id" in transition_sql
+    assert "AND batch_id = NEW.batch_id" in transition_sql
+    assert "outcome recommendation must match organization and batch" in transition_sql
+
+    assert "trg_recommendation_owner_update" in transition_sql
+    assert "BEFORE UPDATE OF rec_id, organization_id, batch_id" in transition_sql
+    assert "ON dispatch_recommendations" in transition_sql
+    assert "recommendation ownership cannot diverge from its outcome" in transition_sql
