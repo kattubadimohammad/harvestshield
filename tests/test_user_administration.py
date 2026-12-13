@@ -342,3 +342,198 @@ def test_admin_page_denies_viewer_and_allows_admin(
     assert not admin_app.exception
     assert any("Create user" in item.value for item in admin_app.subheader)
     assert not admin_app.dataframe[0].value.empty
+
+
+def test_org_admin_user_listing_deactivation_activation_and_role_assignment_are_tenant_isolated(
+    seeded_conn,
+):
+    platform_admin = create_test_admin_context(seeded_conn)
+    org_a_admin = create_test_context(
+        seeded_conn, username="tenant_org_a_admin", role=Role.ORG_ADMIN
+    )
+    with seeded_conn:
+        seeded_conn.execute(
+            "INSERT INTO organizations (org_id, slug, name, status) VALUES ('org-b', 'org-b', 'Organization B', 'active')"
+        )
+    org_b_user = create_user(
+        seeded_conn,
+        actor=platform_admin,
+        username="tenant_org_b_user",
+        display_name="Org B Member",
+        password="OrgBUserPassword#2026",
+    )
+    assign_organization_role(
+        seeded_conn,
+        actor=platform_admin,
+        target_user_id=org_b_user.user_id,
+        organization_id="org-b",
+        role=Role.OPERATOR,
+    )
+    unassigned_user = create_user(
+        seeded_conn,
+        actor=platform_admin,
+        username="platform_unassigned_user",
+        display_name="Unassigned User",
+        password="UnassignedPassword#2026",
+    )
+
+    # 1. Org A admin creating a user auto-binds them to Org A as VIEWER and lists them.
+    org_a_staff = create_user(
+        seeded_conn,
+        actor=org_a_admin,
+        username="tenant_org_a_staff",
+        display_name="Org A Staff",
+        password="OrgAStaffPassword#2026",
+    )
+    visible_for_a = {
+        row["username"]
+        for row in list_users_for_management(seeded_conn, actor=org_a_admin)
+    }
+    assert "tenant_org_a_admin" in visible_for_a
+    assert "tenant_org_a_staff" in visible_for_a
+    assert "tenant_org_b_user" not in visible_for_a
+    assert "platform_unassigned_user" not in visible_for_a
+    assert platform_admin.username not in visible_for_a
+
+    # PLATFORM_ADMIN still sees all users.
+    visible_for_platform = {
+        row["username"]
+        for row in list_users_for_management(seeded_conn, actor=platform_admin)
+    }
+    assert {
+        "tenant_org_a_admin",
+        "tenant_org_a_staff",
+        "tenant_org_b_user",
+        "platform_unassigned_user",
+    }.issubset(visible_for_platform)
+
+    # 2. Org A admin cannot deactivate Org B user (zero DB/session mutations).
+    with pytest.raises(PermissionError, match="within their organization"):
+        deactivate_user(seeded_conn, org_b_user.user_id, actor=org_a_admin)
+    assert seeded_conn.execute(
+        "SELECT is_active FROM users WHERE user_id = ?", (org_b_user.user_id,)
+    ).fetchone()[0] == 1
+
+    # 3. Org A admin cannot reactivate deactivated Org B user (zero DB mutations).
+    deactivate_user(seeded_conn, org_b_user.user_id, actor=platform_admin)
+    with pytest.raises(PermissionError, match="within their organization"):
+        activate_user(seeded_conn, org_b_user.user_id, actor=org_a_admin)
+    assert seeded_conn.execute(
+        "SELECT is_active FROM users WHERE user_id = ?", (org_b_user.user_id,)
+    ).fetchone()[0] == 0
+
+    # 4. Org A admin cannot attach Org B user into Org A (zero membership writes).
+    activate_user(seeded_conn, org_b_user.user_id, actor=platform_admin)
+    with pytest.raises(PermissionError, match="another organization"):
+        assign_organization_role(
+            seeded_conn,
+            actor=org_a_admin,
+            target_user_id=org_b_user.user_id,
+            organization_id=DEFAULT_PILOT_ORG_ID,
+            role=Role.OPERATOR,
+        )
+    assert seeded_conn.execute(
+        "SELECT COUNT(*) FROM organization_memberships WHERE organization_id = ? AND user_id = ?",
+        (DEFAULT_PILOT_ORG_ID, org_b_user.user_id),
+    ).fetchone()[0] == 0
+
+    # 5. Same-organization administration succeeds (role update, deactivate, reactivate).
+    assign_organization_role(
+        seeded_conn,
+        actor=org_a_admin,
+        target_user_id=org_a_staff.user_id,
+        organization_id=DEFAULT_PILOT_ORG_ID,
+        role=Role.OPERATOR,
+    )
+    deactivate_user(seeded_conn, org_a_staff.user_id, actor=org_a_admin)
+    assert activate_user(seeded_conn, org_a_staff.user_id, actor=org_a_admin) is True
+
+    # 6. Suspended organization denies deactivation/reactivation/role-assignment.
+    with seeded_conn:
+        seeded_conn.execute(
+            "UPDATE organizations SET status = 'suspended' WHERE org_id = ?",
+            (DEFAULT_PILOT_ORG_ID,),
+        )
+    with pytest.raises(PermissionError):
+        deactivate_user(seeded_conn, org_a_staff.user_id, actor=org_a_admin)
+    with pytest.raises(PermissionError):
+        activate_user(seeded_conn, org_a_staff.user_id, actor=org_a_admin)
+    with pytest.raises(PermissionError):
+        assign_organization_role(
+            seeded_conn,
+            actor=org_a_admin,
+            target_user_id=org_a_staff.user_id,
+            organization_id=DEFAULT_PILOT_ORG_ID,
+            role=Role.VIEWER,
+        )
+
+    # 7. Revoked membership denies management operations.
+    with seeded_conn:
+        seeded_conn.execute(
+            "UPDATE organizations SET status = 'active' WHERE org_id = ?",
+            (DEFAULT_PILOT_ORG_ID,),
+        )
+    assign_organization_role(
+        seeded_conn,
+        actor=platform_admin,
+        target_user_id=org_a_staff.user_id,
+        organization_id=DEFAULT_PILOT_ORG_ID,
+        role=Role.ORG_ADMIN,
+    )
+    assert revoke_organization_role(
+        seeded_conn,
+        actor=platform_admin,
+        target_user_id=org_a_admin.user_id,
+        organization_id=DEFAULT_PILOT_ORG_ID,
+    )
+    with pytest.raises(PermissionError):
+        list_users_for_management(seeded_conn, actor=org_a_admin)
+    with pytest.raises(PermissionError):
+        deactivate_user(seeded_conn, org_a_staff.user_id, actor=org_a_admin)
+
+
+def test_user_administration_page_hides_cross_org_users_from_org_admin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auth_token_factory
+):
+    db_path = tmp_path / "admin_isolation.db"
+    conn = initialize_database(db_path)
+    try:
+        platform_admin = create_test_admin_context(conn)
+        with conn:
+            conn.execute(
+                "INSERT INTO organizations (org_id, slug, name, status) VALUES ('org-b', 'org-b', 'Organization B', 'active')"
+            )
+        org_b_user = create_user(
+            conn,
+            actor=platform_admin,
+            username="ui_secret_org_b_user",
+            display_name="Secret Org B User",
+            password="OrgBUserPassword#2026",
+        )
+        assign_organization_role(
+            conn,
+            actor=platform_admin,
+            target_user_id=org_b_user.user_id,
+            organization_id="org-b",
+            role=Role.OPERATOR,
+        )
+    finally:
+        conn.close()
+
+    monkeypatch.setenv("HARVESTSHIELD_DB_PATH", str(db_path))
+    monkeypatch.delenv("HARVESTSHIELD_DATABASE_URL", raising=False)
+
+    org_a_token = auth_token_factory(
+        db_path, username="ui_org_a_admin", role=Role.ORG_ADMIN
+    )
+    app = AppTest.from_file(
+        str(_REPO_ROOT / "pages" / "9_User_Administration.py"), default_timeout=60
+    )
+    app.session_state[SESSION_TOKEN_STATE_KEY] = org_a_token
+    app.run(timeout=60)
+
+    assert not app.exception
+    # Dataframes: [0]=Organizations, [1]=Organization memberships, [2]=User accounts.
+    users_df = app.dataframe[2].value
+    assert "ui_org_a_admin" in users_df["Username"].tolist()
+    assert "ui_secret_org_b_user" not in users_df["Username"].tolist()

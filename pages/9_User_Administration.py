@@ -214,6 +214,11 @@ with left:
 
 with right:
     st.subheader("User accounts")
+    if not actor.is_platform_admin:
+        st.caption(
+            "Showing accounts belonging to this organization only. "
+            "New users created here start with Viewer access in this organization."
+        )
     users_frame = pd.DataFrame(
         [
             {

@@ -443,6 +443,24 @@ def assign_organization_role(
             raise PermissionError(
                 "Platform administrators cannot receive organization operational roles."
             )
+        if not authorized.is_platform_admin:
+            other_org_membership = execute_backend_sql(
+                conn,
+                sqlite_sql="""
+                SELECT 1 FROM organization_memberships
+                WHERE user_id = ? AND organization_id != ?
+                """,
+                postgres_sql="""
+                SELECT 1 FROM organization_memberships
+                WHERE user_id = %s AND organization_id != %s
+                """,
+                params=(target_user_id, organization_id),
+            ).fetchone()
+            if other_org_membership is not None:
+                record_authorization_denial(conn, authorized, now_utc=now_utc)
+                raise PermissionError(
+                    "Organization administrators cannot attach users belonging to another organization."
+                )
 
         current_membership = execute_backend_sql(
             conn,
@@ -597,18 +615,43 @@ def list_users_for_management(
     actor: AuthorizationContext | None,
 ) -> list[dict[str, Any]]:
     """List non-secret user metadata for an authorized administration view."""
-    require_permission(actor, Permission.USER_MANAGE, conn=conn)
-    rows = execute_backend_sql(
-        conn,
-        sqlite_sql="""
-        SELECT user_id, username, display_name, is_active, is_admin, created_at
-        FROM users ORDER BY username
-        """,
-        postgres_sql="""
-        SELECT user_id, username, display_name, is_active, is_admin, created_at
-        FROM users ORDER BY username
-        """,
-    ).fetchall()
+    authorized = require_permission(actor, Permission.USER_MANAGE, conn=conn)
+    if authorized.is_platform_admin:
+        rows = execute_backend_sql(
+            conn,
+            sqlite_sql="""
+            SELECT user_id, username, display_name, is_active, is_admin, created_at
+            FROM users ORDER BY username
+            """,
+            postgres_sql="""
+            SELECT user_id, username, display_name, is_active, is_admin, created_at
+            FROM users ORDER BY username
+            """,
+        ).fetchall()
+    else:
+        scoped = require_organization_scope(actor, Permission.USER_MANAGE, conn=conn)
+        rows = execute_backend_sql(
+            conn,
+            sqlite_sql="""
+            SELECT u.user_id, u.username, u.display_name, u.is_active, u.is_admin, u.created_at
+            FROM users u
+            WHERE EXISTS (
+                SELECT 1 FROM organization_memberships m
+                WHERE m.user_id = u.user_id AND m.organization_id = ?
+            )
+            ORDER BY u.username
+            """,
+            postgres_sql="""
+            SELECT u.user_id, u.username, u.display_name, u.is_active, u.is_admin, u.created_at
+            FROM users u
+            WHERE EXISTS (
+                SELECT 1 FROM organization_memberships m
+                WHERE m.user_id = u.user_id AND m.organization_id = %s
+            )
+            ORDER BY u.username
+            """,
+            params=(scoped.organization_id,),
+        ).fetchall()
     return [dict(row) for row in rows]
 
 

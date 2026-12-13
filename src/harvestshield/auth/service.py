@@ -213,6 +213,29 @@ def create_user(
                 now.isoformat(),
             ),
         )
+        if not authorized.is_platform_admin and authorized.organization_id is not None:
+            execute_backend_sql(
+                conn,
+                sqlite_sql="""
+                INSERT INTO organization_memberships (
+                    membership_id, organization_id, user_id, role, status, granted_by_user_id, created_at
+                ) VALUES (?, ?, ?, 'viewer', 'active', ?, ?)
+                ON CONFLICT (organization_id, user_id) DO NOTHING
+                """,
+                postgres_sql="""
+                INSERT INTO organization_memberships (
+                    membership_id, organization_id, user_id, role, status, granted_by_user_id, created_at
+                ) VALUES (%s, %s, %s, 'viewer', 'active', %s, %s)
+                ON CONFLICT (organization_id, user_id) DO NOTHING
+                """,
+                params=(
+                    str(uuid4()),
+                    authorized.organization_id,
+                    user_id,
+                    authorized.user_id,
+                    now.isoformat(),
+                ),
+            )
     created = get_user_by_id(conn, user_id)
     assert created is not None
     return created
@@ -580,6 +603,57 @@ def revoke_session(
     return True
 
 
+def _require_target_user_org_scope(
+    conn: Any,
+    *,
+    authorized: Any,
+    user_id: str,
+    now_utc: datetime | None = None,
+) -> None:
+    """Enforce that non-platform admins only manage users scoped to their organization."""
+    if authorized.is_platform_admin:
+        return
+    from harvestshield.authz.service import record_authorization_denial
+
+    if authorized.organization_id is None or authorized.organization_status != "active":
+        record_authorization_denial(conn, authorized, now_utc=now_utc)
+        raise PermissionError("Authorization denied: active organization membership is required.")
+    in_org = execute_backend_sql(
+        conn,
+        sqlite_sql="""
+        SELECT 1 FROM organization_memberships
+        WHERE organization_id = ? AND user_id = ?
+        """,
+        postgres_sql="""
+        SELECT 1 FROM organization_memberships
+        WHERE organization_id = %s AND user_id = %s
+        """,
+        params=(authorized.organization_id, user_id),
+    ).fetchone()
+    if in_org is None:
+        record_authorization_denial(conn, authorized, now_utc=now_utc)
+        raise PermissionError(
+            "Organization administrators can only manage users within their organization."
+        )
+    other_org = execute_backend_sql(
+        conn,
+        sqlite_sql="""
+        SELECT 1 FROM organization_memberships
+        WHERE user_id = ? AND organization_id != ? AND status = 'active'
+        """,
+        postgres_sql="""
+        SELECT 1 FROM organization_memberships
+        WHERE user_id = %s AND organization_id != %s AND status = 'active'
+        """,
+        params=(user_id, authorized.organization_id),
+    ).fetchone()
+    if other_org is not None:
+        record_authorization_denial(conn, authorized, now_utc=now_utc)
+        raise PermissionError(
+            "Users belonging to multiple organizations can only be managed by a platform administrator."
+        )
+
+
 def deactivate_user(
     conn: Any,
     user_id: str,
@@ -616,6 +690,12 @@ def deactivate_user(
             raise PermissionError(
                 "Only a platform administrator can deactivate a platform administrator account."
             )
+        _require_target_user_org_scope(
+            conn,
+            authorized=authorized,
+            user_id=user_id,
+            now_utc=now_utc,
+        )
         admin_memberships = execute_backend_sql(
             conn,
             sqlite_sql="""
@@ -705,6 +785,12 @@ def activate_user(
             raise PermissionError(
                 "Only a platform administrator can reactivate a platform administrator account."
             )
+        _require_target_user_org_scope(
+            conn,
+            authorized=authorized,
+            user_id=user_id,
+            now_utc=now_utc,
+        )
         if bool(int(row["is_active"])):
             return False
         now = _utc_now(now_utc)
