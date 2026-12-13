@@ -10,7 +10,10 @@ from typing import Any
 
 from harvestshield import ENGINE_VERSION
 from harvestshield.authz.models import AuthorizationContext, Permission
-from harvestshield.authz.service import require_permission
+from harvestshield.authz.service import (
+    require_batch_scope,
+    require_organization_scope,
+)
 from harvestshield.db.connection import insert_returning_id_any
 from harvestshield.domain.provenance import (
     CropParameterInput,
@@ -468,9 +471,14 @@ def run_dispatch_optimization(
     run_id: str | None = None,
 ) -> DispatchRunResult:
     """Authorize and run a dispatch comparison."""
-    authorized = require_permission(actor, Permission.DISPATCH_RUN, conn=conn)
-    if authorized.organization_id is None:
-        raise PermissionError("Authorization denied: active organization context is required.")
+    require_organization_scope(actor, Permission.DISPATCH_RUN, conn=conn)
+    if conn is not None:
+        require_batch_scope(
+            conn,
+            actor=actor,
+            batch_id=batch.batch_id,
+            permission=Permission.DISPATCH_RUN,
+        )
     return _run_dispatch_optimization(
         batch=batch,
         profile=profile,
@@ -494,9 +502,13 @@ def save_recommendation_run(
     actor: AuthorizationContext | None = None,
 ) -> list[int]:
     """Persist all ranked and blocked options for an optimization run to SQLite or PostgreSQL."""
-    authorized = require_permission(actor, Permission.DISPATCH_RUN, conn=conn)
-    if authorized.organization_id is None:
-        raise PermissionError("Authorization denied: active organization context is required.")
+    require_organization_scope(actor, Permission.DISPATCH_RUN, conn=conn)
+    authorized = require_batch_scope(
+        conn,
+        actor=actor,
+        batch_id=run_result.batch_id,
+        permission=Permission.DISPATCH_RUN,
+    )
     inserted_ids: list[int] = []
     all_options = list(run_result.ranked_feasible_options) + list(run_result.blocked_options)
     insert_cols = """(

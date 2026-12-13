@@ -277,7 +277,7 @@ def require_organization_scope(
     ctx: AuthorizationContext | None,
     permission: Permission,
     *,
-    conn: Any,
+    conn: Any = None,
     now_utc: datetime | None = None,
 ) -> AuthorizationContext:
     """Require a revalidated permission and an active organization membership."""
@@ -293,10 +293,43 @@ def require_organization_scope(
         or authorized.organization_status != "active"
         or authorized.role is None
     ):
-        record_authorization_denial(conn, authorized, now_utc=now_utc)
+        if conn is not None:
+            record_authorization_denial(conn, authorized, now_utc=now_utc)
         raise PermissionError(
             "Authorization denied: active organization membership is required."
         )
+    return authorized
+
+
+def require_batch_scope(
+    conn: Any,
+    *,
+    actor: AuthorizationContext | None,
+    batch_id: str,
+    permission: Permission = Permission.OVERVIEW_REPORTS_READ,
+    now_utc: datetime | None = None,
+) -> AuthorizationContext:
+    """Return the revalidated active organization that owns an existing batch."""
+    authorized = require_organization_scope(
+        actor,
+        permission,
+        conn=conn,
+        now_utc=now_utc,
+    )
+    row = execute_backend_sql(
+        conn,
+        sqlite_sql="""
+        SELECT 1 FROM harvest_batches
+        WHERE organization_id = ? AND batch_id = ?
+        """,
+        postgres_sql="""
+        SELECT 1 FROM harvest_batches
+        WHERE organization_id = %s AND batch_id = %s
+        """,
+        params=(authorized.organization_id, batch_id),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"Batch not found in the active organization: {batch_id!r}")
     return authorized
 
 

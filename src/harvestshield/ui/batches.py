@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from harvestshield.authz.models import AuthorizationContext, Permission
 from harvestshield.authz.service import (
+    require_batch_scope,
     require_organization_scope,
     require_permission,
 )
@@ -19,36 +20,6 @@ from harvestshield.engine.models import BatchInput
 
 class BatchRegistrationError(ValueError):
     """Raised when batch registration input is invalid."""
-
-
-def require_batch_scope(
-    conn: Any,
-    *,
-    actor: AuthorizationContext | None,
-    batch_id: str,
-    permission: Permission = Permission.OVERVIEW_REPORTS_READ,
-) -> AuthorizationContext:
-    """Return the revalidated active organization that owns an existing batch."""
-    authorized = require_organization_scope(
-        actor,
-        permission,
-        conn=conn,
-    )
-    row = execute_backend_sql(
-        conn,
-        sqlite_sql="""
-        SELECT 1 FROM harvest_batches
-        WHERE organization_id = ? AND batch_id = ?
-        """,
-        postgres_sql="""
-        SELECT 1 FROM harvest_batches
-        WHERE organization_id = %s AND batch_id = %s
-        """,
-        params=(authorized.organization_id, batch_id),
-    ).fetchone()
-    if row is None:
-        raise KeyError(f"Batch not found in the active organization: {batch_id!r}")
-    return authorized
 
 
 def list_batches(
