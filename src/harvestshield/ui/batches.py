@@ -12,7 +12,6 @@ from harvestshield.authz.models import AuthorizationContext, Permission
 from harvestshield.authz.service import (
     require_batch_scope,
     require_organization_scope,
-    require_permission,
 )
 from harvestshield.db.connection import execute_backend_sql
 from harvestshield.engine.models import BatchInput
@@ -120,9 +119,7 @@ def register_batch(
     The initial quality factor is a neutral database-required placeholder, not
     an AI assessment. Human review remains pending until the quality workflow.
     """
-    authorized = require_permission(actor, Permission.BATCH_REGISTER, conn=conn)
-    if authorized.organization_id is None:
-        raise PermissionError("Authorization denied: active organization context is required.")
+    authorized = require_organization_scope(actor, Permission.BATCH_REGISTER, conn=conn)
     clean_label = batch_label.strip()
     clean_origin = origin_label.strip()
     if not clean_label:

@@ -6,7 +6,7 @@ import json
 from typing import Any
 
 from harvestshield.authz.models import AuthorizationContext, Permission
-from harvestshield.authz.service import require_permission
+from harvestshield.authz.service import require_organization_scope
 from harvestshield.db.connection import execute_backend_sql
 from harvestshield.domain.provenance import CropProfileInput
 from harvestshield.integrations.vision.gemini_client import GeminiVisionClient
@@ -25,9 +25,7 @@ def list_batches_pending_vision(
     actor: AuthorizationContext | None,
 ) -> list[dict[str, Any]]:
     """Return registered batches that do not yet have a persisted vision assessment."""
-    authorized = require_permission(actor, Permission.OVERVIEW_REPORTS_READ, conn=conn)
-    if authorized.organization_id is None or authorized.organization_status != "active":
-        raise PermissionError("Authorization denied: active organization context is required.")
+    authorized = require_organization_scope(actor, Permission.OVERVIEW_REPORTS_READ, conn=conn)
     rows = execute_backend_sql(
         conn,
         sqlite_sql="""

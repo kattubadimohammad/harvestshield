@@ -98,8 +98,11 @@ try:
             params=(scoped_actor.organization_id,),
         ).fetchone()
         stats["runs"] = int(runs_row["cnt"])
-except Exception:
-    pass
+except PermissionError as exc:
+    st.error(str(exc))
+    st.stop()
+except Exception as exc:
+    st.warning(f"Workspace metrics are temporarily unavailable ({type(exc).__name__}).")
 
 st.markdown("### 3. Live Workspace Readiness")
 m1, m2, m3, m4 = st.columns(4)

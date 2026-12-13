@@ -470,3 +470,112 @@ def test_dispatch_denies_platform_admin_and_suspended_org(seeded_conn):
         save_recommendation_run(seeded_conn, dummy_result, actor=op_a)
 
     assert seeded_conn.execute("SELECT COUNT(*) FROM dispatch_recommendations").fetchone()[0] == 0
+
+
+def test_register_batch_and_pending_vision_enforce_organization_scope(seeded_conn):
+    from authz_test_utils import create_test_admin_context
+    from harvestshield.ui.batches import register_batch
+    from harvestshield.ui.vision import list_batches_pending_vision
+
+    admin_ctx = create_test_admin_context(seeded_conn)
+    op_ctx = create_test_context(seeded_conn, username="scope_op", role=Role.OPERATOR)
+
+    # 1. PLATFORM_ADMIN is denied by require_organization_scope.
+    with pytest.raises(PermissionError):
+        register_batch(
+            seeded_conn,
+            actor=admin_ctx,
+            crop_id="onion_cured_dry",
+            batch_label="Blocked Admin Lot",
+            harvest_timestamp="2026-12-10T08:00:00+05:30",
+            initial_weight_kg=100.0,
+            origin_label="Kolar",
+            origin_lat=13.13,
+            origin_lon=78.13,
+        )
+    with pytest.raises(PermissionError):
+        list_batches_pending_vision(seeded_conn, actor=admin_ctx)
+
+    # 2. Suspended organization is denied by require_organization_scope.
+    with seeded_conn:
+        seeded_conn.execute(
+            "UPDATE organizations SET status = 'suspended' WHERE org_id = ?",
+            (DEFAULT_PILOT_ORG_ID,),
+        )
+    try:
+        with pytest.raises(PermissionError):
+            register_batch(
+                seeded_conn,
+                actor=op_ctx,
+                crop_id="onion_cured_dry",
+                batch_label="Blocked Suspended Lot",
+                harvest_timestamp="2026-12-10T08:00:00+05:30",
+                initial_weight_kg=100.0,
+                origin_label="Kolar",
+                origin_lat=13.13,
+                origin_lon=78.13,
+            )
+        with pytest.raises(PermissionError):
+            list_batches_pending_vision(seeded_conn, actor=op_ctx)
+    finally:
+        with seeded_conn:
+            seeded_conn.execute(
+                "UPDATE organizations SET status = 'active' WHERE org_id = ?",
+                (DEFAULT_PILOT_ORG_ID,),
+            )
+
+    # 3. Legitimate operator succeeds.
+    batch_id = register_batch(
+        seeded_conn,
+        actor=op_ctx,
+        crop_id="onion_cured_dry",
+        batch_label="Valid Lot",
+        harvest_timestamp="2026-12-10T08:00:00+05:30",
+        initial_weight_kg=100.0,
+        origin_label="Kolar",
+        origin_lat=13.13,
+        origin_lon=78.13,
+    )
+    pending = list_batches_pending_vision(seeded_conn, actor=op_ctx)
+    assert [row["batch_id"] for row in pending] == [batch_id]
+
+
+def test_overview_page_handles_permission_and_database_errors_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auth_token_factory
+):
+    from pathlib import Path as _Path
+    from streamlit.testing.v1 import AppTest
+    from harvestshield.db.schema import initialize_database
+    from harvestshield.ui.auth_gate import SESSION_TOKEN_STATE_KEY
+
+    db_path = tmp_path / "overview_err.db"
+    conn = initialize_database(db_path)
+    conn.close()
+    monkeypatch.setenv("HARVESTSHIELD_DB_PATH", str(db_path))
+    monkeypatch.delenv("HARVESTSHIELD_DATABASE_URL", raising=False)
+    token = auth_token_factory(db_path, username="overview_viewer", role=Role.VIEWER)
+    overview_path = str(_Path(__file__).resolve().parents[1] / "pages" / "1_Overview.py")
+
+    # 1. Database error shows redacted warning with exception class name only.
+    def _raise_db_err(*args, **kwargs):
+        raise RuntimeError("secret postgresql://user:pass@host/db leaked")
+
+    monkeypatch.setattr("harvestshield.ui.batches.list_batches", _raise_db_err)
+    app_err = AppTest.from_file(overview_path, default_timeout=60)
+    app_err.session_state[SESSION_TOKEN_STATE_KEY] = token
+    app_err.run(timeout=60)
+    assert not app_err.exception
+    assert any("RuntimeError" in w.value for w in app_err.warning)
+    assert not any("postgresql://" in w.value for w in app_err.warning)
+
+    # 2. PermissionError stops with st.error rather than showing silent 0 metrics.
+    def _raise_perm(*args, **kwargs):
+        raise PermissionError("Authorization denied: active organization membership is required.")
+
+    monkeypatch.setattr("harvestshield.ui.batches.list_batches", _raise_perm)
+    app_perm = AppTest.from_file(overview_path, default_timeout=60)
+    app_perm.session_state[SESSION_TOKEN_STATE_KEY] = token
+    app_perm.run(timeout=60)
+    assert not app_perm.exception
+    assert any("Authorization denied" in e.value for e in app_perm.error)
+    assert not app_perm.metric

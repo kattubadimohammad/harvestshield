@@ -608,15 +608,11 @@ def _require_target_user_org_scope(
     *,
     authorized: Any,
     user_id: str,
-    now_utc: datetime | None = None,
 ) -> None:
     """Enforce that non-platform admins only manage users scoped to their organization."""
     if authorized.is_platform_admin:
         return
-    from harvestshield.authz.service import record_authorization_denial
-
     if authorized.organization_id is None or authorized.organization_status != "active":
-        record_authorization_denial(conn, authorized, now_utc=now_utc)
         raise PermissionError("Authorization denied: active organization membership is required.")
     in_org = execute_backend_sql(
         conn,
@@ -631,7 +627,6 @@ def _require_target_user_org_scope(
         params=(authorized.organization_id, user_id),
     ).fetchone()
     if in_org is None:
-        record_authorization_denial(conn, authorized, now_utc=now_utc)
         raise PermissionError(
             "Organization administrators can only manage users within their organization."
         )
@@ -648,7 +643,6 @@ def _require_target_user_org_scope(
         params=(user_id, authorized.organization_id),
     ).fetchone()
     if other_org is not None:
-        record_authorization_denial(conn, authorized, now_utc=now_utc)
         raise PermissionError(
             "Users belonging to multiple organizations can only be managed by a platform administrator."
         )
@@ -676,87 +670,89 @@ def deactivate_user(
         record_authorization_denial(conn, authorized, now_utc=now_utc)
         raise PermissionError("Users cannot deactivate their own account.")
     now = _utc_now(now_utc)
-    with conn:
-        row = execute_backend_sql(
-            conn,
-            sqlite_sql="SELECT username, is_admin FROM users WHERE user_id = ?",
-            postgres_sql="SELECT username, is_admin FROM users WHERE user_id = %s",
-            params=(user_id,),
-        ).fetchone()
-        if row is None:
-            raise ValueError("User not found.")
-        if bool(int(row["is_admin"])) and not authorized.is_platform_admin:
-            record_authorization_denial(conn, authorized, now_utc=now_utc)
-            raise PermissionError(
-                "Only a platform administrator can deactivate a platform administrator account."
-            )
-        _require_target_user_org_scope(
-            conn,
-            authorized=authorized,
-            user_id=user_id,
-            now_utc=now_utc,
-        )
-        admin_memberships = execute_backend_sql(
-            conn,
-            sqlite_sql="""
-            SELECT m.organization_id
-            FROM organization_memberships m
-            JOIN organizations o ON o.org_id = m.organization_id
-            WHERE m.user_id = ? AND m.role = 'org_admin'
-              AND m.status = 'active' AND o.status = 'active'
-            """,
-            postgres_sql="""
-            SELECT m.organization_id
-            FROM organization_memberships m
-            JOIN organizations o ON o.org_id = m.organization_id
-            WHERE m.user_id = %s AND m.role = 'org_admin'
-              AND m.status = 'active' AND o.status = 'active'
-            """,
-            params=(user_id,),
-        ).fetchall()
-        for membership in admin_memberships:
-            _prevent_last_active_org_admin_removal(
+    try:
+        with conn:
+            row = execute_backend_sql(
                 conn,
-                organization_id=str(membership["organization_id"]),
-                target_user_id=user_id,
-                actor=authorized,
-                now_utc=now_utc,
+                sqlite_sql="SELECT username, is_admin FROM users WHERE user_id = ?",
+                postgres_sql="SELECT username, is_admin FROM users WHERE user_id = %s",
+                params=(user_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("User not found.")
+            if bool(int(row["is_admin"])) and not authorized.is_platform_admin:
+                raise PermissionError(
+                    "Only a platform administrator can deactivate a platform administrator account."
+                )
+            _require_target_user_org_scope(
+                conn,
+                authorized=authorized,
+                user_id=user_id,
             )
-        execute_backend_sql(
-            conn,
-            sqlite_sql="""
-            UPDATE users
-            SET is_active = 0, deactivated_at = ?
-            WHERE user_id = ?
-            """,
-            postgres_sql="""
-            UPDATE users
-            SET is_active = 0, deactivated_at = %s
-            WHERE user_id = %s
-            """,
-            params=(now.isoformat(), user_id),
-        )
-        execute_backend_sql(
-            conn,
-            sqlite_sql="""
-            UPDATE user_sessions
-            SET revoked_at = ?
-            WHERE user_id = ? AND revoked_at IS NULL
-            """,
-            postgres_sql="""
-            UPDATE user_sessions
-            SET revoked_at = %s
-            WHERE user_id = %s AND revoked_at IS NULL
-            """,
-            params=(now.isoformat(), user_id),
-        )
-        _record_auth_event(
-            conn,
-            user_id=user_id,
-            username_attempted=str(row["username"]),
-            event_type="account_deactivated",
-            created_at=now,
-        )
+            admin_memberships = execute_backend_sql(
+                conn,
+                sqlite_sql="""
+                SELECT m.organization_id
+                FROM organization_memberships m
+                JOIN organizations o ON o.org_id = m.organization_id
+                WHERE m.user_id = ? AND m.role = 'org_admin'
+                  AND m.status = 'active' AND o.status = 'active'
+                """,
+                postgres_sql="""
+                SELECT m.organization_id
+                FROM organization_memberships m
+                JOIN organizations o ON o.org_id = m.organization_id
+                WHERE m.user_id = %s AND m.role = 'org_admin'
+                  AND m.status = 'active' AND o.status = 'active'
+                """,
+                params=(user_id,),
+            ).fetchall()
+            for membership in admin_memberships:
+                _prevent_last_active_org_admin_removal(
+                    conn,
+                    organization_id=str(membership["organization_id"]),
+                    target_user_id=user_id,
+                    actor=authorized,
+                    now_utc=now_utc,
+                )
+            execute_backend_sql(
+                conn,
+                sqlite_sql="""
+                UPDATE users
+                SET is_active = 0, deactivated_at = ?
+                WHERE user_id = ?
+                """,
+                postgres_sql="""
+                UPDATE users
+                SET is_active = 0, deactivated_at = %s
+                WHERE user_id = %s
+                """,
+                params=(now.isoformat(), user_id),
+            )
+            execute_backend_sql(
+                conn,
+                sqlite_sql="""
+                UPDATE user_sessions
+                SET revoked_at = ?
+                WHERE user_id = ? AND revoked_at IS NULL
+                """,
+                postgres_sql="""
+                UPDATE user_sessions
+                SET revoked_at = %s
+                WHERE user_id = %s AND revoked_at IS NULL
+                """,
+                params=(now.isoformat(), user_id),
+            )
+            _record_auth_event(
+                conn,
+                user_id=user_id,
+                username_attempted=str(row["username"]),
+                event_type="account_deactivated",
+                created_at=now,
+            )
+    except PermissionError:
+        record_authorization_denial(conn, authorized, now_utc=now_utc)
+        raise
 
 
 def activate_user(
@@ -771,45 +767,47 @@ def activate_user(
     from harvestshield.authz.service import record_authorization_denial, require_permission
 
     authorized = require_permission(actor, Permission.USER_MANAGE, conn=conn, now_utc=now_utc)
-    with conn:
-        row = execute_backend_sql(
-            conn,
-            sqlite_sql="SELECT username, is_active, is_admin FROM users WHERE user_id = ?",
-            postgres_sql="SELECT username, is_active, is_admin FROM users WHERE user_id = %s",
-            params=(user_id,),
-        ).fetchone()
-        if row is None:
-            raise ValueError("User not found.")
-        if bool(int(row["is_admin"])) and not authorized.is_platform_admin:
-            record_authorization_denial(conn, authorized, now_utc=now_utc)
-            raise PermissionError(
-                "Only a platform administrator can reactivate a platform administrator account."
+    try:
+        with conn:
+            row = execute_backend_sql(
+                conn,
+                sqlite_sql="SELECT username, is_active, is_admin FROM users WHERE user_id = ?",
+                postgres_sql="SELECT username, is_active, is_admin FROM users WHERE user_id = %s",
+                params=(user_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("User not found.")
+            if bool(int(row["is_admin"])) and not authorized.is_platform_admin:
+                raise PermissionError(
+                    "Only a platform administrator can reactivate a platform administrator account."
+                )
+            _require_target_user_org_scope(
+                conn,
+                authorized=authorized,
+                user_id=user_id,
             )
-        _require_target_user_org_scope(
-            conn,
-            authorized=authorized,
-            user_id=user_id,
-            now_utc=now_utc,
-        )
-        if bool(int(row["is_active"])):
-            return False
-        now = _utc_now(now_utc)
-        execute_backend_sql(
-            conn,
-            sqlite_sql="""
-            UPDATE users
-            SET is_active = 1, deactivated_at = NULL,
-                failed_login_attempts = 0, locked_until = NULL
-            WHERE user_id = ?
-            """,
-            postgres_sql="""
-            UPDATE users
-            SET is_active = 1, deactivated_at = NULL,
-                failed_login_attempts = 0, locked_until = NULL
-            WHERE user_id = %s
-            """,
-            params=(user_id,),
-        )
+            if bool(int(row["is_active"])):
+                return False
+            now = _utc_now(now_utc)
+            execute_backend_sql(
+                conn,
+                sqlite_sql="""
+                UPDATE users
+                SET is_active = 1, deactivated_at = NULL,
+                    failed_login_attempts = 0, locked_until = NULL
+                WHERE user_id = ?
+                """,
+                postgres_sql="""
+                UPDATE users
+                SET is_active = 1, deactivated_at = NULL,
+                    failed_login_attempts = 0, locked_until = NULL
+                WHERE user_id = %s
+                """,
+                params=(user_id,),
+            )
+    except PermissionError:
+        record_authorization_denial(conn, authorized, now_utc=now_utc)
+        raise
     return True
 
 

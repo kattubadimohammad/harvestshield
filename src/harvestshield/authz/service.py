@@ -382,7 +382,6 @@ def _prevent_last_active_org_admin_removal(
         params=(organization_id, target_user_id),
     ).fetchone()
     if other_admins is not None and int(other_admins["admin_count"]) == 0:
-        record_authorization_denial(conn, actor, now_utc=now_utc)
         raise PermissionError(
             "Cannot remove the last active administrator from an active organization."
         )
@@ -415,121 +414,122 @@ def assign_organization_role(
 
     now = _utc_now(now_utc)
     membership_id = str(uuid4())
-    with conn:
-        org_row = execute_backend_sql(
-            conn,
-            sqlite_sql="SELECT status FROM organizations WHERE org_id = ?",
-            postgres_sql="SELECT status FROM organizations WHERE org_id = %s",
-            params=(organization_id,),
-        ).fetchone()
-        if org_row is None:
-            raise ValueError(f"Organization not found: {organization_id!r}")
-        if str(org_row["status"]) != "active":
-            record_authorization_denial(conn, authorized, now_utc=now_utc)
-            raise PermissionError("Cannot assign roles in a suspended organization.")
+    try:
+        with conn:
+            org_row = execute_backend_sql(
+                conn,
+                sqlite_sql="SELECT status FROM organizations WHERE org_id = ?",
+                postgres_sql="SELECT status FROM organizations WHERE org_id = %s",
+                params=(organization_id,),
+            ).fetchone()
+            if org_row is None:
+                raise ValueError(f"Organization not found: {organization_id!r}")
+            if str(org_row["status"]) != "active":
+                raise PermissionError("Cannot assign roles in a suspended organization.")
 
-        target_row = execute_backend_sql(
-            conn,
-            sqlite_sql="SELECT username, is_active, is_admin FROM users WHERE user_id = ?",
-            postgres_sql="SELECT username, is_active, is_admin FROM users WHERE user_id = %s",
-            params=(target_user_id,),
-        ).fetchone()
-        if target_row is None:
-            raise ValueError(f"Target user not found: {target_user_id!r}")
-        if not bool(int(target_row["is_active"])):
-            raise ValueError("Cannot assign a role to a deactivated user.")
-        if bool(int(target_row["is_admin"])):
-            record_authorization_denial(conn, authorized, now_utc=now_utc)
-            raise PermissionError(
-                "Platform administrators cannot receive organization operational roles."
-            )
-        if not authorized.is_platform_admin:
-            other_org_membership = execute_backend_sql(
+            target_row = execute_backend_sql(
+                conn,
+                sqlite_sql="SELECT username, is_active, is_admin FROM users WHERE user_id = ?",
+                postgres_sql="SELECT username, is_active, is_admin FROM users WHERE user_id = %s",
+                params=(target_user_id,),
+            ).fetchone()
+            if target_row is None:
+                raise ValueError(f"Target user not found: {target_user_id!r}")
+            if not bool(int(target_row["is_active"])):
+                raise ValueError("Cannot assign a role to a deactivated user.")
+            if bool(int(target_row["is_admin"])):
+                raise PermissionError(
+                    "Platform administrators cannot receive organization operational roles."
+                )
+            if not authorized.is_platform_admin:
+                other_org_membership = execute_backend_sql(
+                    conn,
+                    sqlite_sql="""
+                    SELECT 1 FROM organization_memberships
+                    WHERE user_id = ? AND organization_id != ?
+                    """,
+                    postgres_sql="""
+                    SELECT 1 FROM organization_memberships
+                    WHERE user_id = %s AND organization_id != %s
+                    """,
+                    params=(target_user_id, organization_id),
+                ).fetchone()
+                if other_org_membership is not None:
+                    raise PermissionError(
+                        "Organization administrators cannot attach users belonging to another organization."
+                    )
+
+            current_membership = execute_backend_sql(
                 conn,
                 sqlite_sql="""
-                SELECT 1 FROM organization_memberships
-                WHERE user_id = ? AND organization_id != ?
+                SELECT role, status FROM organization_memberships
+                WHERE organization_id = ? AND user_id = ?
                 """,
                 postgres_sql="""
-                SELECT 1 FROM organization_memberships
-                WHERE user_id = %s AND organization_id != %s
+                SELECT role, status FROM organization_memberships
+                WHERE organization_id = %s AND user_id = %s
                 """,
-                params=(target_user_id, organization_id),
+                params=(organization_id, target_user_id),
             ).fetchone()
-            if other_org_membership is not None:
-                record_authorization_denial(conn, authorized, now_utc=now_utc)
-                raise PermissionError(
-                    "Organization administrators cannot attach users belonging to another organization."
+            if (
+                current_membership is not None
+                and str(current_membership["status"]) == "active"
+                and str(current_membership["role"]) == Role.ORG_ADMIN.value
+                and role != Role.ORG_ADMIN
+            ):
+                _prevent_last_active_org_admin_removal(
+                    conn,
+                    organization_id=organization_id,
+                    target_user_id=target_user_id,
+                    actor=authorized,
+                    now_utc=now_utc,
                 )
 
-        current_membership = execute_backend_sql(
-            conn,
-            sqlite_sql="""
-            SELECT role, status FROM organization_memberships
-            WHERE organization_id = ? AND user_id = ?
-            """,
-            postgres_sql="""
-            SELECT role, status FROM organization_memberships
-            WHERE organization_id = %s AND user_id = %s
-            """,
-            params=(organization_id, target_user_id),
-        ).fetchone()
-        if (
-            current_membership is not None
-            and str(current_membership["status"]) == "active"
-            and str(current_membership["role"]) == Role.ORG_ADMIN.value
-            and role != Role.ORG_ADMIN
-        ):
-            _prevent_last_active_org_admin_removal(
+            execute_backend_sql(
                 conn,
-                organization_id=organization_id,
-                target_user_id=target_user_id,
-                actor=authorized,
-                now_utc=now_utc,
+                sqlite_sql="""
+                INSERT INTO organization_memberships (
+                    membership_id, organization_id, user_id, role, status, granted_by_user_id, created_at
+                ) VALUES (?, ?, ?, ?, 'active', ?, ?)
+                ON CONFLICT (organization_id, user_id) DO UPDATE SET
+                    role = excluded.role,
+                    status = 'active',
+                    granted_by_user_id = excluded.granted_by_user_id
+                """,
+                postgres_sql="""
+                INSERT INTO organization_memberships (
+                    membership_id, organization_id, user_id, role, status, granted_by_user_id, created_at
+                ) VALUES (%s, %s, %s, %s, 'active', %s, %s)
+                ON CONFLICT (organization_id, user_id) DO UPDATE SET
+                    role = EXCLUDED.role,
+                    status = 'active',
+                    granted_by_user_id = EXCLUDED.granted_by_user_id
+                """,
+                params=(
+                    membership_id,
+                    organization_id,
+                    target_user_id,
+                    role.value,
+                    authorized.user_id,
+                    now.isoformat(),
+                ),
             )
-
-        execute_backend_sql(
-            conn,
-            sqlite_sql="""
-            INSERT INTO organization_memberships (
-                membership_id, organization_id, user_id, role, status, granted_by_user_id, created_at
-            ) VALUES (?, ?, ?, ?, 'active', ?, ?)
-            ON CONFLICT (organization_id, user_id) DO UPDATE SET
-                role = excluded.role,
-                status = 'active',
-                granted_by_user_id = excluded.granted_by_user_id
-            """,
-            postgres_sql="""
-            INSERT INTO organization_memberships (
-                membership_id, organization_id, user_id, role, status, granted_by_user_id, created_at
-            ) VALUES (%s, %s, %s, %s, 'active', %s, %s)
-            ON CONFLICT (organization_id, user_id) DO UPDATE SET
-                role = EXCLUDED.role,
-                status = 'active',
-                granted_by_user_id = EXCLUDED.granted_by_user_id
-            """,
-            params=(
-                membership_id,
-                organization_id,
-                target_user_id,
-                role.value,
-                authorized.user_id,
-                now.isoformat(),
-            ),
-        )
-        row = execute_backend_sql(
-            conn,
-            sqlite_sql="SELECT membership_id FROM organization_memberships WHERE organization_id = ? AND user_id = ?",
-            postgres_sql="SELECT membership_id FROM organization_memberships WHERE organization_id = %s AND user_id = %s",
-            params=(organization_id, target_user_id),
-        ).fetchone()
-        _record_auth_event(
-            conn,
-            user_id=target_user_id,
-            username_attempted=str(target_row["username"]),
-            event_type="role_assigned",
-            created_at=now,
-        )
+            row = execute_backend_sql(
+                conn,
+                sqlite_sql="SELECT membership_id FROM organization_memberships WHERE organization_id = ? AND user_id = ?",
+                postgres_sql="SELECT membership_id FROM organization_memberships WHERE organization_id = %s AND user_id = %s",
+                params=(organization_id, target_user_id),
+            ).fetchone()
+            _record_auth_event(
+                conn,
+                user_id=target_user_id,
+                username_attempted=str(target_row["username"]),
+                event_type="role_assigned",
+                created_at=now,
+            )
+    except PermissionError:
+        record_authorization_denial(conn, authorized, now_utc=now_utc)
+        raise
     return str(row["membership_id"]) if row is not None else membership_id
 
 
@@ -553,59 +553,63 @@ def revoke_organization_role(
         )
 
     now = _utc_now(now_utc)
-    with conn:
-        target_row = execute_backend_sql(
-            conn,
-            sqlite_sql="SELECT username FROM users WHERE user_id = ?",
-            postgres_sql="SELECT username FROM users WHERE user_id = %s",
-            params=(target_user_id,),
-        ).fetchone()
-        current_membership = execute_backend_sql(
-            conn,
-            sqlite_sql="""
-            SELECT role FROM organization_memberships
-            WHERE organization_id = ? AND user_id = ? AND status = 'active'
-            """,
-            postgres_sql="""
-            SELECT role FROM organization_memberships
-            WHERE organization_id = %s AND user_id = %s AND status = 'active'
-            """,
-            params=(organization_id, target_user_id),
-        ).fetchone()
-        if (
-            current_membership is not None
-            and str(current_membership["role"]) == Role.ORG_ADMIN.value
-        ):
-            _prevent_last_active_org_admin_removal(
+    try:
+        with conn:
+            target_row = execute_backend_sql(
                 conn,
-                organization_id=organization_id,
-                target_user_id=target_user_id,
-                actor=authorized,
-                now_utc=now_utc,
+                sqlite_sql="SELECT username FROM users WHERE user_id = ?",
+                postgres_sql="SELECT username FROM users WHERE user_id = %s",
+                params=(target_user_id,),
+            ).fetchone()
+            current_membership = execute_backend_sql(
+                conn,
+                sqlite_sql="""
+                SELECT role FROM organization_memberships
+                WHERE organization_id = ? AND user_id = ? AND status = 'active'
+                """,
+                postgres_sql="""
+                SELECT role FROM organization_memberships
+                WHERE organization_id = %s AND user_id = %s AND status = 'active'
+                """,
+                params=(organization_id, target_user_id),
+            ).fetchone()
+            if (
+                current_membership is not None
+                and str(current_membership["role"]) == Role.ORG_ADMIN.value
+            ):
+                _prevent_last_active_org_admin_removal(
+                    conn,
+                    organization_id=organization_id,
+                    target_user_id=target_user_id,
+                    actor=authorized,
+                    now_utc=now_utc,
+                )
+            cursor = execute_backend_sql(
+                conn,
+                sqlite_sql="""
+                UPDATE organization_memberships
+                SET status = 'revoked'
+                WHERE organization_id = ? AND user_id = ? AND status = 'active'
+                """,
+                postgres_sql="""
+                UPDATE organization_memberships
+                SET status = 'revoked'
+                WHERE organization_id = %s AND user_id = %s AND status = 'active'
+                """,
+                params=(organization_id, target_user_id),
             )
-        cursor = execute_backend_sql(
-            conn,
-            sqlite_sql="""
-            UPDATE organization_memberships
-            SET status = 'revoked'
-            WHERE organization_id = ? AND user_id = ? AND status = 'active'
-            """,
-            postgres_sql="""
-            UPDATE organization_memberships
-            SET status = 'revoked'
-            WHERE organization_id = %s AND user_id = %s AND status = 'active'
-            """,
-            params=(organization_id, target_user_id),
-        )
-        if getattr(cursor, "rowcount", 0) != 1:
-            return False
-        _record_auth_event(
-            conn,
-            user_id=target_user_id,
-            username_attempted=str(target_row["username"]) if target_row is not None else target_user_id,
-            event_type="role_revoked",
-            created_at=now,
-        )
+            if getattr(cursor, "rowcount", 0) != 1:
+                return False
+            _record_auth_event(
+                conn,
+                user_id=target_user_id,
+                username_attempted=str(target_row["username"]) if target_row is not None else target_user_id,
+                event_type="role_revoked",
+                created_at=now,
+            )
+    except PermissionError:
+        record_authorization_denial(conn, authorized, now_utc=now_utc)
+        raise
     return True
 
 

@@ -537,3 +537,84 @@ def test_user_administration_page_hides_cross_org_users_from_org_admin(
     users_df = app.dataframe[2].value
     assert "ui_org_a_admin" in users_df["Username"].tolist()
     assert "ui_secret_org_b_user" not in users_df["Username"].tolist()
+
+
+def test_authorization_denial_audit_events_persist_after_rollback(seeded_conn):
+    platform_admin = create_test_admin_context(seeded_conn)
+    org_a_admin = create_test_context(
+        seeded_conn, username="audit_org_a_admin", role=Role.ORG_ADMIN
+    )
+    with seeded_conn:
+        seeded_conn.execute(
+            "INSERT INTO organizations (org_id, slug, name, status) VALUES ('org-b', 'org-b', 'Organization B', 'active')"
+        )
+    org_b_user = create_user(
+        seeded_conn,
+        actor=platform_admin,
+        username="audit_org_b_user",
+        display_name="Audit Org B User",
+        password="OrgBUserPassword#2026",
+    )
+    assign_organization_role(
+        seeded_conn,
+        actor=platform_admin,
+        target_user_id=org_b_user.user_id,
+        organization_id="org-b",
+        role=Role.OPERATOR,
+    )
+
+    def _denial_count() -> int:
+        return int(
+            seeded_conn.execute(
+                "SELECT COUNT(*) FROM auth_events WHERE event_type = 'authorization_denied'"
+            ).fetchone()[0]
+        )
+
+    assert _denial_count() == 0
+
+    # 1. Cross-org deactivate_user denial persists exactly 1 audit row and makes 0 mutations.
+    with pytest.raises(PermissionError):
+        deactivate_user(seeded_conn, org_b_user.user_id, actor=org_a_admin)
+    assert _denial_count() == 1
+    assert seeded_conn.execute(
+        "SELECT is_active FROM users WHERE user_id = ?", (org_b_user.user_id,)
+    ).fetchone()[0] == 1
+
+    # 2. Cross-org activate_user denial persists exactly 1 audit row and makes 0 mutations.
+    deactivate_user(seeded_conn, org_b_user.user_id, actor=platform_admin)
+    with pytest.raises(PermissionError):
+        activate_user(seeded_conn, org_b_user.user_id, actor=org_a_admin)
+    assert _denial_count() == 2
+    assert seeded_conn.execute(
+        "SELECT is_active FROM users WHERE user_id = ?", (org_b_user.user_id,)
+    ).fetchone()[0] == 0
+
+    # 3. Cross-org assign_organization_role denial persists exactly 1 audit row and makes 0 mutations.
+    activate_user(seeded_conn, org_b_user.user_id, actor=platform_admin)
+    with pytest.raises(PermissionError):
+        assign_organization_role(
+            seeded_conn,
+            actor=org_a_admin,
+            target_user_id=org_b_user.user_id,
+            organization_id=DEFAULT_PILOT_ORG_ID,
+            role=Role.OPERATOR,
+        )
+    assert _denial_count() == 3
+    assert seeded_conn.execute(
+        "SELECT COUNT(*) FROM organization_memberships WHERE organization_id = ? AND user_id = ?",
+        (DEFAULT_PILOT_ORG_ID, org_b_user.user_id),
+    ).fetchone()[0] == 0
+
+    # 4. Last-admin revoke_organization_role denial persists exactly 1 audit row and preserves membership.
+    with pytest.raises(PermissionError, match="last active administrator"):
+        revoke_organization_role(
+            seeded_conn,
+            actor=platform_admin,
+            target_user_id=org_a_admin.user_id,
+            organization_id=DEFAULT_PILOT_ORG_ID,
+        )
+    assert _denial_count() == 4
+    assert seeded_conn.execute(
+        "SELECT status FROM organization_memberships WHERE organization_id = ? AND user_id = ?",
+        (DEFAULT_PILOT_ORG_ID, org_a_admin.user_id),
+    ).fetchone()[0] == "active"
