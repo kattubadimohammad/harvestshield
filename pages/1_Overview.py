@@ -13,7 +13,9 @@ from harvestshield.ui.batches import list_batches
 from harvestshield.ui.auth_gate import (
     require_active_organization_context,
     require_authenticated_session,
+    require_page_permission,
     resolve_ui_authorization_context,
+    safe_load_ui_config,
 )
 from harvestshield.ui.db_session import (
     format_backend_label,
@@ -22,12 +24,15 @@ from harvestshield.ui.db_session import (
 )
 
 st.title("Overview")
-config = load_ui_config()
+config = safe_load_ui_config()
 session = require_authenticated_session(config)
 require_active_organization_context(session, config)
-with ui_db_session(config) as auth_conn:
-    actor = resolve_ui_authorization_context(auth_conn, session)
-    require_permission(actor, Permission.OVERVIEW_REPORTS_READ, conn=auth_conn)
+require_page_permission(
+    config,
+    session,
+    Permission.OVERVIEW_REPORTS_READ,
+    unavailable_message="The workspace database is temporarily unavailable. Please try again.",
+)
 st.write(
     "**HarvestShield** is an AI- and weather-aware post-harvest dispatch decision-support "
     "system built to help farmers and aggregators reduce perishable spoilage and choose "

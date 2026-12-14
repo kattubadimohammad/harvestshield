@@ -16,7 +16,9 @@ from harvestshield.ui.quality_card_view import (
 from harvestshield.ui.auth_gate import (
     require_active_organization_context,
     require_authenticated_session,
+    require_page_permission,
     resolve_ui_authorization_context,
+    safe_load_ui_config,
 )
 from harvestshield.ui.workflow_stepper import render_workflow_stepper
 
@@ -32,16 +34,15 @@ from harvestshield.ui.db_session import load_ui_config, ui_db_session
 from harvestshield.db.connection import execute_backend_sql
 
 st.title("Human Review & Approval")
-config = load_ui_config()
+config = safe_load_ui_config()
 session = require_authenticated_session(config)
 require_active_organization_context(session, config)
-try:
-    with ui_db_session(config) as auth_conn:
-        actor = resolve_ui_authorization_context(auth_conn, session)
-        require_permission(actor, Permission.HUMAN_REVIEW_DECIDE, conn=auth_conn)
-except PermissionError as exc:
-    st.error(str(exc))
-    st.stop()
+require_page_permission(
+    config,
+    session,
+    Permission.HUMAN_REVIEW_DECIDE,
+    unavailable_message="The batch review queue is temporarily unavailable.",
+)
 render_workflow_stepper("review")
 st.write("Review the saved AI observations before the quality factor can influence dispatch planning.")
 st.warning(

@@ -25,23 +25,24 @@ from harvestshield.integrations.weather import (
 from harvestshield.ui.auth_gate import (
     require_active_organization_context,
     require_authenticated_session,
+    require_page_permission,
     resolve_ui_authorization_context,
+    safe_load_ui_config,
 )
 from harvestshield.ui.db_session import load_ui_config, ui_db_session
 from harvestshield.ui.batches import list_batches
 from harvestshield.ui.workflow_stepper import render_workflow_stepper
 
 st.title("Market & Weather")
-config = load_ui_config()
+config = safe_load_ui_config()
 session = require_authenticated_session(config)
 require_active_organization_context(session, config)
-try:
-    with ui_db_session(config) as auth_conn:
-        actor = resolve_ui_authorization_context(auth_conn, session)
-        require_permission(actor, Permission.MARKET_WEATHER_FETCH, conn=auth_conn)
-except PermissionError as exc:
-    st.error(str(exc))
-    st.stop()
+require_page_permission(
+    config,
+    session,
+    Permission.MARKET_WEATHER_FETCH,
+    unavailable_message="Market and weather records could not be loaded. Please refresh and try again.",
+)
 render_workflow_stepper("market")
 st.write("Review mandi price observations and origin-anchored weather for a registered batch.")
 st.caption(

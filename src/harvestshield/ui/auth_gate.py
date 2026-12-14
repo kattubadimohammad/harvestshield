@@ -14,10 +14,13 @@ from harvestshield.auth.models import AuthenticatedSession
 from harvestshield.auth.service import authenticate_user, revoke_session, validate_session
 from harvestshield.authz import (
     AuthorizationContext,
+    Permission,
     list_active_organization_choices,
+    require_organization_scope,
+    require_permission,
     resolve_authorization_context,
 )
-from harvestshield.config import AppConfig
+from harvestshield.config import AppConfig, ProductionConfigError
 from harvestshield.ui.db_session import load_ui_config, ui_db_session
 
 SESSION_TOKEN_STATE_KEY = "auth_session_token"
@@ -152,12 +155,16 @@ def require_active_organization_context(
     resolved_cfg = config or load_ui_config()
     scoped = _ACTIVE_RERUN_ORGANIZATION.get()
     if scoped is not None and scoped[0] == session.session_id:
-        with ui_db_session(resolved_cfg) as conn:
-            actor = resolve_authorization_context(
-                conn,
-                session,
-                organization_id=scoped[1],
-            )
+        try:
+            with ui_db_session(resolved_cfg) as conn:
+                actor = resolve_authorization_context(
+                    conn,
+                    session,
+                    organization_id=scoped[1],
+                )
+        except Exception:
+            st.error("The application database is temporarily unavailable. Please try again.")
+            st.stop()
         if actor is None:
             _clear_active_organization_selection(clear_session_binding=False)
             st.error("Your session or organization access is no longer active. Please sign in again.")
@@ -174,9 +181,13 @@ def require_active_organization_context(
         return actor
 
     _bind_organization_selection(session)
-    with ui_db_session(resolved_cfg) as conn:
-        choices = list_active_organization_choices(conn, session)
-        actor_without_org = resolve_authorization_context(conn, session)
+    try:
+        with ui_db_session(resolved_cfg) as conn:
+            choices = list_active_organization_choices(conn, session)
+            actor_without_org = resolve_authorization_context(conn, session)
+    except Exception:
+        st.error("The application database is temporarily unavailable. Please try again.")
+        st.stop()
 
     if actor_without_org is None:
         _clear_auth_session_state()
@@ -243,12 +254,16 @@ def require_active_organization_context(
         st.stop()
 
     st.session_state[ACTIVE_ORGANIZATION_REQUEST_KEY] = selected_id
-    with ui_db_session(resolved_cfg) as conn:
-        actor = resolve_authorization_context(
-            conn,
-            session,
-            organization_id=selected_id,
-        )
+    try:
+        with ui_db_session(resolved_cfg) as conn:
+            actor = resolve_authorization_context(
+                conn,
+                session,
+                organization_id=selected_id,
+            )
+    except Exception:
+        st.error("The application database is temporarily unavailable. Please try again.")
+        st.stop()
     if actor is None or actor.organization_id != selected_id:
         _clear_active_organization_selection(clear_session_binding=False)
         st.error("The requested organization is no longer available to this account.")
@@ -338,4 +353,44 @@ def require_authenticated_session(
 
     render_login_form(resolved_cfg)
     st.stop()
+    raise RuntimeError("Unreachable after st.stop()")
+
+
+def safe_load_ui_config() -> AppConfig:
+    """Load UI configuration, rendering a secret-safe error and stopping on failure."""
+    try:
+        return load_ui_config()
+    except ProductionConfigError:
+        st.error(
+            "Production database configuration is invalid or missing. "
+            "Check HARVESTSHIELD_ENV and HARVESTSHIELD_DATABASE_URL."
+        )
+        st.stop()
+    except Exception:
+        st.error("Application configuration could not be loaded.")
+        st.stop()
+    raise RuntimeError("Unreachable after st.stop()")
+
+
+def require_page_permission(
+    config: AppConfig,
+    session: AuthenticatedSession,
+    permission: Permission,
+    *,
+    require_org_scope: bool = False,
+    unavailable_message: str = "The application database is temporarily unavailable. Please try again.",
+) -> AuthorizationContext:
+    """Authorize page access against the database, failing closed with friendly UI errors."""
+    try:
+        with ui_db_session(config) as auth_conn:
+            actor = resolve_ui_authorization_context(auth_conn, session)
+            if require_org_scope:
+                return require_organization_scope(actor, permission, conn=auth_conn)
+            return require_permission(actor, permission, conn=auth_conn)
+    except PermissionError as exc:
+        st.error(str(exc))
+        st.stop()
+    except Exception:
+        st.error(unavailable_message)
+        st.stop()
     raise RuntimeError("Unreachable after st.stop()")

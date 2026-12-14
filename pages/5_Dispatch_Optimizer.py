@@ -24,23 +24,24 @@ from harvestshield.integrations.weather import (
 from harvestshield.ui.auth_gate import (
     require_active_organization_context,
     require_authenticated_session,
+    require_page_permission,
     resolve_ui_authorization_context,
+    safe_load_ui_config,
 )
 from harvestshield.ui.db_session import load_ui_config, ui_db_session
 from harvestshield.ui.batches import list_batches
 from harvestshield.ui.workflow_stepper import render_workflow_stepper
 
 st.title("Dispatch Optimizer")
-config = load_ui_config()
+config = safe_load_ui_config()
 session = require_authenticated_session(config)
 require_active_organization_context(session, config)
-try:
-    with ui_db_session(config) as auth_conn:
-        actor = resolve_ui_authorization_context(auth_conn, session)
-        require_permission(actor, Permission.DISPATCH_RUN, conn=auth_conn)
-except PermissionError as exc:
-    st.error(str(exc))
-    st.stop()
+require_page_permission(
+    config,
+    session,
+    Permission.DISPATCH_RUN,
+    unavailable_message="Dispatch inputs could not be loaded from the application database. Please try again.",
+)
 render_workflow_stepper("optimizer")
 st.write("Compare eligible direct-to-market and cold-hub dispatch options using the deterministic HarvestShield engine.")
 st.warning(
@@ -48,30 +49,34 @@ st.warning(
     "They are not guaranteed prices, returns, or food-safety outcomes."
 )
 
-with ui_db_session(config) as conn:
-    actor = resolve_ui_authorization_context(conn, session)
-    batch_rows = list_batches(conn, actor=actor)
-    market_rows = conn.execute(
-        """
-        SELECT market_id, market_name, latitude, longitude,
-               default_commission_pct, default_cess_pct, is_verified
-        FROM market_locations
-        WHERE is_verified = 1
-        ORDER BY state, district, market_name
-        """
-    ).fetchall()
-    cold_hub_rows = conn.execute(
-        """
-        SELECT facility_id, facility_name, district, state, latitude, longitude,
-               chamber_temp_c, chamber_rh_pct, available_capacity_kg,
-               operational_status, ethylene_zone, daily_fee_inr_per_kg,
-               handling_fee_inr_per_kg, verification_source, is_verified,
-               verified_at, capacity_confirmed_at, capacity_ttl_hours
-        FROM cold_storage_facilities
-        WHERE is_verified = 1
-        ORDER BY state, district, facility_name
-        """
-    ).fetchall()
+try:
+    with ui_db_session(config) as conn:
+        actor = resolve_ui_authorization_context(conn, session)
+        batch_rows = list_batches(conn, actor=actor)
+        market_rows = conn.execute(
+            """
+            SELECT market_id, market_name, latitude, longitude,
+                   default_commission_pct, default_cess_pct, is_verified
+            FROM market_locations
+            WHERE is_verified = 1
+            ORDER BY state, district, market_name
+            """
+        ).fetchall()
+        cold_hub_rows = conn.execute(
+            """
+            SELECT facility_id, facility_name, district, state, latitude, longitude,
+                   chamber_temp_c, chamber_rh_pct, available_capacity_kg,
+                   operational_status, ethylene_zone, daily_fee_inr_per_kg,
+                   handling_fee_inr_per_kg, verification_source, is_verified,
+                   verified_at, capacity_confirmed_at, capacity_ttl_hours
+            FROM cold_storage_facilities
+            WHERE is_verified = 1
+            ORDER BY state, district, facility_name
+            """
+        ).fetchall()
+except Exception:
+    st.error("Dispatch inputs could not be loaded from the application database. Please try again.")
+    st.stop()
 
 if not batch_rows:
     st.info("Register a harvest batch before running dispatch optimization.")

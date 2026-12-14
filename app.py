@@ -20,6 +20,7 @@ from harvestshield.ui.auth_gate import (
     render_authenticated_sidebar,
     render_login_form,
     require_authenticated_session,
+    safe_load_ui_config,
 )
 from harvestshield.ui.db_session import load_ui_config
 
@@ -47,7 +48,7 @@ user_administration = st.Page(
 st.title("🌾 HarvestShield")
 st.caption("Save More of Every Harvest. Make Smarter Market Decisions. Reduce Food Loss.")
 
-config = load_ui_config()
+config = safe_load_ui_config()
 session = get_authenticated_session_if_present(config)
 
 if session is None:
