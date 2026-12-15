@@ -2,9 +2,9 @@
 
 AI & Weather-Aware Post-Harvest Dispatch Intelligence (Adaptics – Open Innovation Hackathon 2026).
 
-> **Current status:** The Streamlit prototype is implemented and deployed. Batch registration, Gemini-assisted image assessment, human review, market/weather workflows, dispatch comparison, reports/history, and an illustrative demo walkthrough are present in the application. The public deployment has been opened successfully in an Incognito browser by the project owner. This confirms public reachability, not end-to-end correctness of every live integration.
+> **Current status:** The Streamlit prototype is implemented and deployed on Streamlit Cloud backed by PostgreSQL (Supabase) in production and SQLite for local development/testing. Authenticated workflows cover organization-scoped batch registration, Gemini-assisted image assessment, mandatory human review, market/weather evidence, deterministic dispatch comparison with safety gates, reports/history, user administration, and an illustrative public demo walkthrough.
 >
-> **Verification status:** The latest recorded automated suite result in this repository history is 129 passing tests (GitHub Actions run `46653647971`, commit `85b750c02ef7ca9f3126f7bf56f2c4830c2fc89f`). Treat this as the last documented result, not a claim that the current HEAD has been re-tested. Live AGMARKNET and full end-to-end dispatch validation remain subject to API availability, valid source observations, configured credentials, and eligible reviewed batches.
+> **Verification status:** The latest verified automated regression suite result on `main` (`ca589b59146865b71624a74397d34b803d2213b4`) is **331 passed, 0 failed, 1 skipped** (`pytest -q`). The 1 skipped test is the optional live PostgreSQL integration test (`tests/test_postgres_integration.py:150`), which was skipped because `HARVESTSHIELD_TEST_POSTGRES_URL` was not configured in the sandboxed test environment. Live AGMARKNET and full end-to-end dispatch results remain subject to API availability, valid source observations, configured credentials, and eligible reviewed batches.
 
 ## Live prototype
 
@@ -21,7 +21,8 @@ AI & Weather-Aware Post-Harvest Dispatch Intelligence (Adaptics – Open Innovat
 5. **Market & Weather** — fetch origin-anchored Open-Meteo weather and available AGMARKNET mandi observations. These are contextual observations, not guaranteed route conditions or sale prices.
 6. **Dispatch Optimizer** — compare eligible direct-to-market options using the deterministic engine. It requires an accepted human review, verified market, usable fresh price observations, weather inputs, and explicit operating costs. If prerequisites are missing, the workflow should block rather than invent values.
 7. **Reports & History** — inspect saved batches, recommendation snapshots, and recorded outcomes; download the displayed records as CSV.
-8. **Demo Walkthrough** — a clearly labelled illustrative explanation that makes no live API calls and does not create operational records.
+8. **User Administration** — `PLATFORM_ADMIN` and `ORG_ADMIN` account/role management (`ORG_ADMIN` scoped strictly to its own organization).
+9. **Demo Walkthrough (Simulated Public Mode)** — unauthenticated visitors land on a clearly labelled illustrative walkthrough that makes no live API calls and creates no operational database records, keeping production data isolated from public demo traffic.
 
 ## Important limitations
 
@@ -36,12 +37,13 @@ AI & Weather-Aware Post-Harvest Dispatch Intelligence (Adaptics – Open Innovat
 
 ## Implemented engineering scope
 
-- **M1 — Foundation:** environment-safe configuration, SQLite schema and audit indexes, provenance validation, threshold safety, and versioned crop registry.
-- **M2 — Deterministic engine:** quality/deterioration and cost calculations, feasibility checks, ranking, and persisted recommendation snapshots.
-- **M3 — Weather integration:** Open-Meteo client, schema/unit validation, freshness handling, persistence, and origin-anchored weather segments.
-- **M4 — Vision assessment:** sanitized image intake, structured Gemini client, crop/maturity validation, uncalibrated quality-factor proposal, and audit persistence.
-- **M5 — Market prices:** AGMARKNET integration and source corrections are committed; live API smoke testing and final end-to-end acceptance remain pending.
-- **Streamlit prototype:** application pages are implemented and deployed. End-to-end validation is still dependent on live provider availability and valid operational inputs.
+- **M1 — Foundation:** environment-safe configuration (fail-closed `HARVESTSHIELD_ENV=production` PostgreSQL guard), schema and audit indexes, provenance validation, threshold safety, and versioned crop registry.
+- **M2 — Deterministic engine:** quality/deterioration and cost calculations, feasibility checks, cold-hub safety gates, ranking, and persisted recommendation snapshots.
+- **M3 — Weather integration:** Open-Meteo client, schema/unit validation, freshness handling, persistence, and origin-anchored weather segments (`origin_anchored_proxy_not_route_wide`).
+- **M4 — Vision assessment:** sanitized image intake, structured Gemini client, crop/maturity validation, uncalibrated quality-factor proposal, and mandatory `HUMAN_REVIEWER` separation-of-duties approval before dispatch.
+- **M5 — Market prices:** AGMARKNET 2.0 / `data.gov.in` integration with explicit staleness/unavailability blocks (`MarketPriceUnavailableError`, `MarketPriceStaleError`) rather than fabricated prices.
+- **Production PostgreSQL, Auth & Tenant Isolation:** versioned PostgreSQL migrations (`0001`–`0005`), Argon2id password hashing, server-side sessions, 6-role RBAC (`PLATFORM_ADMIN`, `ORG_ADMIN`, `FPO_MANAGER`, `OPERATOR`, `HUMAN_REVIEWER`, `VIEWER`), strict `organization_id` tenant scoping, and legacy-record quarantine controls.
+- **Streamlit prototype:** deployed with public simulated Demo Walkthrough isolation and authenticated PostgreSQL-backed operational pages. End-to-end estimates depend on live provider availability, valid operational inputs, and uncalibrated parameter disclosures.
 
 ## AGMARKNET market price setup
 
